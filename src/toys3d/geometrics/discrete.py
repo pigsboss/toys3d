@@ -615,3 +615,138 @@ def estimate_symmetry_plane_voxel(mesh, candidate_normals=None,
         best_score = 0.0
 
     return best_n, best_offset, best_score
+
+
+# ---------------------------------------------------------------------------
+# 广义绕数（Generalized Winding Number）—— 供 GWN+MC 补片诊断使用
+# ---------------------------------------------------------------------------
+
+def _triangle_solid_angles(points, tri_verts):
+    """
+    单个三角形对多个采样点的有向立体角（Van Oosterom–Strackee 公式）。
+
+    Parameters
+    ----------
+    points : (N, 3) ndarray
+    tri_verts : (3, 3) ndarray —— 三角形顶点 v0, v1, v2
+
+    Returns
+    -------
+    omega : (N,) float64 ndarray  单位 sr
+    """
+    points = np.asarray(points, dtype=np.float64)
+    v0, v1, v2 = (np.asarray(tri_verts[i], dtype=np.float64) for i in range(3))
+    a = v0[None, :] - points
+    b = v1[None, :] - points
+    c = v2[None, :] - points
+    eps = 1e-30
+    la = np.maximum(np.linalg.norm(a, axis=1), eps)
+    lb = np.maximum(np.linalg.norm(b, axis=1), eps)
+    lc = np.maximum(np.linalg.norm(c, axis=1), eps)
+    num = np.einsum("ni,ni->n", a, np.cross(b, c))
+    den = (la * lb * lc
+           + np.einsum("ni,ni->n", a, b) * lc
+           + np.einsum("ni,ni->n", b, c) * la
+           + np.einsum("ni,ni->n", c, a) * lb)
+    return 2.0 * np.arctan2(num, den)
+
+
+def compute_gwn_on_grid(mesh, grid_points, *, cutoff_radius=None,
+                        target_mem_mb=128, progress=False):
+    """
+    在给定采样点上计算广义绕数：w(p) = (1 / 4π) Σ_T Ω_T(p)。
+
+    必须使用整块 mesh 的三角形（GWN 是全局量）；只在 grid_points 上求值。
+
+    Parameters
+    ----------
+    mesh : trimesh.Trimesh
+    grid_points : (N, 3) ndarray
+    cutoff_radius : float or None
+        只保留质心落在 grid_points bbox 外扩该半径内的三角形。
+        None 时取采样点 bbox 对角线的 3 倍。
+    target_mem_mb : int
+        分块计算的目标临时内存占用（MB）。
+    progress : bool
+        打印进度。
+
+    Returns
+    -------
+    w : (N,) float64 ndarray
+    """
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    qpts = np.asarray(grid_points, dtype=np.float64)
+    N = qpts.shape[0]
+    M = len(faces)
+    if M == 0 or N == 0:
+        return np.zeros(N, dtype=np.float64)
+
+    if cutoff_radius is None:
+        bmin = qpts.min(axis=0)
+        bmax = qpts.max(axis=0)
+        bbox_diag = float(np.linalg.norm(bmax - bmin))
+        cutoff_radius = 3.0 * max(bbox_diag, 1e-9)
+
+    tri_centers = verts[faces].mean(axis=1)          # (M, 3)
+    qmin = qpts.min(axis=0) - cutoff_radius
+    qmax = qpts.max(axis=0) + cutoff_radius
+    keep_mask = np.all(
+        (tri_centers >= qmin[None, :]) & (tri_centers <= qmax[None, :]),
+        axis=1,
+    )
+    keep_idx = np.where(keep_mask)[0]
+    if keep_idx.size == 0:
+        return np.zeros(N, dtype=np.float64)
+
+    faces_kept = faces[keep_idx]
+    v0 = np.ascontiguousarray(verts[faces_kept[:, 0]])
+    v1 = np.ascontiguousarray(verts[faces_kept[:, 1]])
+    v2 = np.ascontiguousarray(verts[faces_kept[:, 2]])
+    M2 = faces_kept.shape[0]
+
+    bytes_per_sample = max(M2 * 3 * 8 * 4, 1)         # a,b,c,cross 四个 (M2,3) 数组
+    target_bytes = int(target_mem_mb) * 1024 * 1024
+    chunk = max(1, target_bytes // bytes_per_sample)
+
+    w = np.zeros(N, dtype=np.float64)
+    eps = 1e-30
+
+    for start in range(0, N, chunk):
+        end = min(start + chunk, N)
+        p = qpts[start:end]                           # (C, 3)
+
+        a = v0[None, :, :] - p[:, None, :]            # (C, M2, 3)
+        b = v1[None, :, :] - p[:, None, :]
+        c = v2[None, :, :] - p[:, None, :]
+
+        la = np.maximum(np.linalg.norm(a, axis=-1), eps)
+        lb = np.maximum(np.linalg.norm(b, axis=-1), eps)
+        lc = np.maximum(np.linalg.norm(c, axis=-1), eps)
+
+        ab = np.sum(a * b, axis=-1)
+        bc = np.sum(b * c, axis=-1)
+        ca = np.sum(c * a, axis=-1)
+
+        num = np.einsum("cmi,cmi->cm", a, np.cross(b, c))
+        den = la * lb * lc + ab * lc + bc * la + ca * lb
+        omega = 2.0 * np.arctan2(num, den)
+
+        w[start:end] = np.sum(omega, axis=1) / (4.0 * np.pi)
+
+        if progress and ((start // max(chunk, 1)) % 8 == 0):
+            print(f"    [GWN] chunk {start}/{N} (M_kept={M2})", flush=True)
+
+    return w
+
+
+def count_w_crossings(w, level=0.5):
+    """统计三向相邻体素对中跨越 level 的对数（粗略反映过渡带面积）。"""
+    w = np.asarray(w)
+    if w.ndim != 3:
+        return 0
+    above = w > level
+    cx = int(np.sum(above[:-1, :, :] != above[1:, :, :]))
+    cy = int(np.sum(above[:, :-1, :] != above[:, 1:, :]))
+    cz = int(np.sum(above[:, :, :-1] != above[:, :, 1:]))
+    return cx + cy + cz

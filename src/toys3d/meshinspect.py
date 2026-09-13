@@ -1326,6 +1326,23 @@ def main():
         help="打印 Seifert 曲面曲率统计信息"
     )
     parser.add_argument(
+        "--gwn-diagnose",
+        action="store_true",
+        help="可视化边界组件时计算 GWN 场 + MC 等值面并叠加显示（Stage 0 诊断用）",
+    )
+    parser.add_argument(
+        "--gwn-diagnose-resolution",
+        type=int,
+        default=48,
+        help="GWN 诊断体素网格每轴分辨率，默认 48；可试 24 / 32 / 64",
+    )
+    parser.add_argument(
+        "--gwn-diagnose-pad-ratio",
+        type=float,
+        default=0.2,
+        help="GWN 诊断包围盒外扩比例，默认 0.2",
+    )
+    parser.add_argument(
         "--print-camera-info",
         action="store_true",
         help="在可视化窗口关闭后输出窗口大小、摄像机位置/朝向等参数"

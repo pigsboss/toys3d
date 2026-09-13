@@ -24,6 +24,10 @@ from .reporting import (
     load_boundary_component_data,
     load_uncovered_edge_data,
 )
+from .geometrics.discrete import (
+    compute_gwn_on_grid,
+    count_w_crossings,
+)
 from .meshrepair import (
     compute_seifert_curvature_stats,
     compute_seifert_fill_stats,
@@ -901,6 +905,233 @@ def _print_boundary_component_diagnostics(mesh, comp, boundary_type, boundary_id
             prev_set = cur_set
 
 
+def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
+                     resolution=48, pad_ratio=0.2, verbose=True):
+    """
+    Stage 0 诊断：在给定 loop 上计算 GWN 场、MC 等值面，并导出切片 PNG。
+
+    返回 dict: {"mc_mesh": Trimesh|None, "stats": {...}, "slice_paths": [...]}
+    """
+    from scipy.spatial import cKDTree
+    from skimage import measure as sk_measure
+
+    loop_vertices = [int(v) for v in loop_vertices]
+    n = len(loop_vertices)
+    if n < 3:
+        return {"mc_mesh": None, "stats": {"error": "loop_too_short"}, "slice_paths": []}
+
+    loop_pts = np.asarray(mesh.vertices[loop_vertices], dtype=np.float64)
+    loop_centroid = loop_pts.mean(axis=0)
+
+    # --- 1. 局部 bbox ---
+    vmin = loop_pts.min(axis=0)
+    vmax = loop_pts.max(axis=0)
+    extent = np.maximum(vmax - vmin, 1e-9)
+    pad = float(pad_ratio * extent.max())
+    bmin = vmin - pad
+    bmax = vmax + pad
+    bbox_diag = float(np.linalg.norm(bmax - bmin))
+
+    # --- 2. 网格 ---
+    nx = ny = nz = int(max(8, resolution))
+    gx = np.linspace(bmin[0], bmax[0], nx)
+    gy = np.linspace(bmin[1], bmax[1], ny)
+    gz = np.linspace(bmin[2], bmax[2], nz)
+    dx = float((bmax[0] - bmin[0]) / max(nx - 1, 1))
+    dy = float((bmax[1] - bmin[1]) / max(ny - 1, 1))
+    dz = float((bmax[2] - bmin[2]) / max(nz - 1, 1))
+    voxel_size = float(np.mean([dx, dy, dz]))
+
+    # --- 3. 采样点 ---
+    GX, GY, GZ = np.meshgrid(gx, gy, gz, indexing="ij")
+    qpts = np.stack([GX.ravel(), GY.ravel(), GZ.ravel()], axis=1)
+
+    edge_lengths = np.linalg.norm(np.roll(loop_pts, -1, axis=0) - loop_pts, axis=1)
+    if verbose:
+        print(f"  [GWN] bbox_diag={bbox_diag:.6f}, grid={nx}x{ny}x{nz}, "
+              f"voxel={voxel_size:.6f}")
+        print(f"  [GWN] loop_edges: min={edge_lengths.min():.6e}, "
+              f"median={np.median(edge_lengths):.6e}, max={edge_lengths.max():.6e}")
+
+    # --- 4. GWN ---
+    w_flat = compute_gwn_on_grid(mesh, qpts, progress=verbose)
+    w = w_flat.reshape(nx, ny, nz)
+    w_min, w_max = float(w.min()), float(w.max())
+    if verbose:
+        print(f"  [GWN] w range: [{w_min:.4f}, {w_max:.4f}]  "
+              f"has 0.5 transition: {bool(w_min < 0.5 < w_max)}")
+
+    # --- 5. Marching Cubes ---
+    mc_mesh = None
+    try:
+        verts_mc, faces_mc, _, _ = sk_measure.marching_cubes(
+            w, level=0.5, spacing=(dx, dy, dz)
+        )
+        if len(faces_mc) > 0:
+            mc_mesh = trimesh.Trimesh(
+                vertices=verts_mc + bmin[None, :],
+                faces=faces_mc,
+                process=False,
+            )
+    except Exception as e:
+        if verbose:
+            print(f"  [GWN] MC failed: {e}")
+
+    snap_max = snap_mean = float("nan")
+    chi = None
+    n_comp = None
+    if mc_mesh is not None and len(mc_mesh.faces) > 0:
+        try:
+            tree = cKDTree(np.asarray(mc_mesh.vertices))
+            dists, _ = tree.query(loop_pts)
+            snap_max = float(dists.max())
+            snap_mean = float(dists.mean())
+        except Exception:
+            pass
+        try:
+            n_comp = len(mc_mesh.split(only_watertight=False))
+        except Exception:
+            pass
+        try:
+            chi = int(mc_mesh.euler_number)
+        except Exception:
+            pass
+
+    # --- 6. 三张正交切片 PNG（质心对齐 + 分层 colormap + 多层等值线 + 点叠） ---
+    slice_paths = []
+    if output_dir is not None:
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            from matplotlib.colors import LinearSegmentedColormap
+
+            cmap_gwn = LinearSegmentedColormap.from_list(
+                "gwn_band",
+                [
+                    (0.00, "#12335c"),
+                    (0.30, "#12335c"),
+                    (0.40, "#5fa6d9"),
+                    (0.50, "#f7f7f7"),
+                    (0.60, "#d37777"),
+                    (0.70, "#7a1f1f"),
+                    (1.00, "#7a1f1f"),
+                ],
+                N=512,
+            )
+
+            i_c = int(np.argmin(np.abs(gx - loop_centroid[0])))
+            j_c = int(np.argmin(np.abs(gy - loop_centroid[1])))
+            k_c = int(np.argmin(np.abs(gz - loop_centroid[2])))
+
+            mc_world = mc_mesh.vertices if mc_mesh is not None else np.zeros((0, 3))
+
+            def _render(name, data_xy, xarr, yarr,
+                        loop_xy, mc_xy, title):
+                fig, ax = plt.subplots(figsize=(6.5, 6.5))
+                im = ax.imshow(
+                    data_xy.T, cmap=cmap_gwn, vmin=0.0, vmax=1.0,
+                    origin="lower", aspect="equal",
+                    extent=[xarr[0], xarr[-1], yarr[0], yarr[-1]],
+                )
+                try:
+                    ax.contour(xarr, yarr, data_xy.T,
+                                levels=[0.5], colors="k", linewidths=1.6)
+                    ax.contour(xarr, yarr, data_xy.T,
+                                levels=[0.4, 0.6], colors="k",
+                                linewidths=0.7, linestyles="dashed", alpha=0.6)
+                except Exception:
+                    pass
+                if loop_xy is not None and len(loop_xy) > 0:
+                    ax.scatter(loop_xy[:, 0], loop_xy[:, 1],
+                                s=18, c="crimson", edgecolors="white",
+                                linewidths=0.6, zorder=5, label="loop")
+                if mc_xy is not None and len(mc_xy) > 0:
+                    ax.scatter(mc_xy[:, 0], mc_xy[:, 1],
+                                s=8, c="lime", edgecolors="black",
+                                linewidths=0.3, alpha=0.85, zorder=4, label="MC")
+                ax.set_title(title)
+                ax.set_xlabel("axis-0")
+                ax.set_ylabel("axis-1")
+                plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+                if (loop_xy is not None and len(loop_xy) > 0) or \
+                   (mc_xy is not None and len(mc_xy) > 0):
+                    ax.legend(loc="upper right", fontsize=8)
+                out = output_dir / f"{name}.png"
+                fig.savefig(out, dpi=110, bbox_inches="tight")
+                plt.close(fig)
+                return str(out)
+
+            # z 切片
+            m_l = np.abs(loop_pts[:, 2] - gz[k_c]) < 1.5 * voxel_size
+            m_m = (np.abs(mc_world[:, 2] - gz[k_c]) < 1.5 * voxel_size
+                   if len(mc_world) else np.zeros(0, dtype=bool))
+            slice_paths.append(_render(
+                "slice_z", w[:, :, k_c], gx, gy,
+                loop_pts[m_l][:, :2] if m_l.any() else None,
+                mc_world[m_m][:, :2] if (len(mc_world) and m_m.any()) else None,
+                f"z = {gz[k_c]:.4f}",
+            ))
+
+            # y 切片
+            m_l = np.abs(loop_pts[:, 1] - gy[j_c]) < 1.5 * voxel_size
+            m_m = (np.abs(mc_world[:, 1] - gy[j_c]) < 1.5 * voxel_size
+                   if len(mc_world) else np.zeros(0, dtype=bool))
+            slice_paths.append(_render(
+                "slice_y", w[:, j_c, :], gx, gz,
+                loop_pts[m_l][:, [0, 2]] if m_l.any() else None,
+                mc_world[m_m][:, [0, 2]] if (len(mc_world) and m_m.any()) else None,
+                f"y = {gy[j_c]:.4f}",
+            ))
+
+            # x 切片
+            m_l = np.abs(loop_pts[:, 0] - gx[i_c]) < 1.5 * voxel_size
+            m_m = (np.abs(mc_world[:, 0] - gx[i_c]) < 1.5 * voxel_size
+                   if len(mc_world) else np.zeros(0, dtype=bool))
+            slice_paths.append(_render(
+                "slice_x", w[i_c, :, :], gy, gz,
+                loop_pts[m_l][:, [1, 2]] if m_l.any() else None,
+                mc_world[m_m][:, [1, 2]] if (len(mc_world) and m_m.any()) else None,
+                f"x = {gx[i_c]:.4f}",
+            ))
+        except Exception as e:
+            import traceback
+            if verbose:
+                print(f"  [GWN] slice PNG failed: {e}")
+                traceback.print_exc()
+
+    # --- 7. stats ---
+    stats = {
+        "loop_vertex_count": int(n),
+        "bbox_diag": bbox_diag,
+        "grid_shape": [int(nx), int(ny), int(nz)],
+        "voxel_size": voxel_size,
+        "loop_edge_min": float(edge_lengths.min()),
+        "loop_edge_max": float(edge_lengths.max()),
+        "loop_edge_ratio": float(edge_lengths.max() / (edge_lengths.min() + 1e-30)),
+        "w_min": w_min,
+        "w_max": w_max,
+        "w_has_transition": bool(w_min < 0.5 < w_max),
+        "w_crossings": count_w_crossings(w, 0.5),
+        "mc_vertices": int(len(mc_mesh.vertices)) if mc_mesh else 0,
+        "mc_faces": int(len(mc_mesh.faces)) if mc_mesh else 0,
+        "mc_components": n_comp,
+        "mc_euler": chi,
+        "snap_max": snap_max,
+        "snap_mean": snap_mean,
+        "snap_max_in_voxels": (snap_max / voxel_size)
+                              if np.isfinite(snap_max) and voxel_size > 0 else None,
+    }
+    if verbose:
+        print("  [GWN] stats:")
+        for k, v in stats.items():
+            print(f"    {k}: {v}")
+
+    return {"mc_mesh": mc_mesh, "stats": stats, "slice_paths": slice_paths}
+
+
 def visualize_boundary_component(mesh, args):
     """
     可视化健康孔洞或未覆盖开放边分量及其局部三角面片。
@@ -1184,6 +1415,37 @@ def visualize_boundary_component(mesh, args):
                             print(f"    {k}: {v:.6f}")
             else:
                 print("  [WARN] 未找到有效的健康孔洞边界环")
+
+    # ---- GWN + MC 诊断（Stage 0 研究用） ----
+    if getattr(args, "gwn_diagnose", False):
+        loop_for_gwn = comp.get("healthy_hole_vertex_indices") or comp.get("vertices") or []
+        if not loop_for_gwn or len(loop_for_gwn) < 3:
+            print("  [GWN] 无可用 loop，跳过诊断")
+        else:
+            print("\n=== GWN + MC 诊断 ===")
+            diag_dir = (Path(args.boundary_data_dir) / "gwn_diag"
+                        / f"{effective_boundary_type}_{boundary_id}")
+            try:
+                diag = _gwn_mc_diagnose(
+                    mesh, loop_for_gwn,
+                    output_dir=diag_dir,
+                    resolution=getattr(args, "gwn_diagnose_resolution", 48),
+                    pad_ratio=getattr(args, "gwn_diagnose_pad_ratio", 0.2),
+                    verbose=True,
+                )
+                if diag["mc_mesh"] is not None and len(diag["mc_mesh"].faces) > 0:
+                    mc_vis = diag["mc_mesh"].copy()
+                    mc_vis.visual.face_colors = [255, 80, 80, 170]
+                    if args.double_sided:
+                        mc_vis = make_double_sided(mc_vis)
+                    scene.add_geometry(mc_vis)
+                    print(f"  [GWN] MC mesh 已叠加到场景: {len(mc_vis.faces)} 面")
+                for sp in diag["slice_paths"]:
+                    print(f"  [GWN] slice: {sp}")
+            except Exception as e:
+                import traceback
+                print(f"  [GWN][ERROR] {e}")
+                traceback.print_exc()
 
     if getattr(args, "debug_scene", False):
         print_scene_debug_info(scene, title="Boundary Component Scene Debug Info")
