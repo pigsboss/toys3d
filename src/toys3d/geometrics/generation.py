@@ -242,18 +242,25 @@ def _candidate_projection_normals(points, mesh=None, loop_vertices=None):
     ])
 
     if mesh is not None and loop_vertices is not None:
-        face_normals = []
-        if hasattr(mesh, 'vertex_faces'):
-            for v in loop_vertices:
-                faces = mesh.vertex_faces[v]
-                for f in faces:
-                    if f >= 0:
-                        face_normals.append(mesh.face_normals[f])
-        if face_normals:
-            avg = np.mean(face_normals, axis=0)
-            norm = np.linalg.norm(avg)
-            if norm > 1e-12:
-                normals.append(avg / norm)
+        try:
+            loop_arr = np.asarray(loop_vertices, dtype=np.int64)
+            faces_arr = np.asarray(mesh.faces, dtype=np.int64)
+            if faces_arr.size > 0 and loop_arr.size > 0:
+                mask = (
+                    np.isin(faces_arr[:, 0], loop_arr)
+                    | np.isin(faces_arr[:, 1], loop_arr)
+                    | np.isin(faces_arr[:, 2], loop_arr)
+                )
+                if np.any(mask):
+                    fn = mesh.face_normals[mask]
+                    if len(fn) > 0:
+                        avg = np.mean(fn, axis=0)
+                        norm = float(np.linalg.norm(avg))
+                        if norm > 1e-12:
+                            normals.append(avg / norm)
+        except Exception:
+            # 边界法向提示仅是启发式；任何失败都不应阻断主路径。
+            pass
 
     return normals
 
