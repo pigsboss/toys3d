@@ -1343,6 +1343,15 @@ def main():
         help="GWN 诊断包围盒外扩比例，默认 0.2",
     )
     parser.add_argument(
+        "--gwn-component-ply",
+        type=str,
+        default=None,
+        help="用于 GWN 计算的组件 PLY 路径（可选）。"
+             "不给则使用输入的全网格；给出时可大幅加速。"
+             "注意：此 PLY 必须与输入网格共享同一世界坐标系（通常是 "
+             "extract_components 生成的局部网格）。",
+    )
+    parser.add_argument(
         "--print-camera-info",
         action="store_true",
         help="在可视化窗口关闭后输出窗口大小、摄像机位置/朝向等参数"

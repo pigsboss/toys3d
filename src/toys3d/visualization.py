@@ -906,9 +906,15 @@ def _print_boundary_component_diagnostics(mesh, comp, boundary_type, boundary_id
 
 
 def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
-                     resolution=48, pad_ratio=0.2, verbose=True):
+                     resolution=48, pad_ratio=0.2, verbose=True,
+                     gwn_mesh=None):
     """
     Stage 0 诊断：在给定 loop 上计算 GWN 场、MC 等值面，并导出切片 PNG。
+
+    gwn_mesh : trimesh.Trimesh or None
+        用于计算 GWN 的网格。若为 None，使用 `mesh`（全网格）。
+        传入局部组件 PLY 可大幅减少计算量。
+        `loop_vertices` 始终按原始 `mesh` 的索引解释（用于提取 3D 坐标）。
 
     返回 dict: {"mc_mesh": Trimesh|None, "stats": {...}, "slice_paths": [...]}
     """
@@ -922,6 +928,12 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
 
     loop_pts = np.asarray(mesh.vertices[loop_vertices], dtype=np.float64)
     loop_centroid = loop_pts.mean(axis=0)
+
+    source_mesh = gwn_mesh if gwn_mesh is not None else mesh
+    if verbose:
+        tag = "组件网格" if gwn_mesh is not None else "全网格"
+        print(f"  [GWN] GWN 计算源: {tag} "
+              f"({len(source_mesh.vertices)} 顶点, {len(source_mesh.faces)} 面)")
 
     # --- 1. 局部 bbox ---
     vmin = loop_pts.min(axis=0)
@@ -954,7 +966,7 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
               f"median={np.median(edge_lengths):.6e}, max={edge_lengths.max():.6e}")
 
     # --- 4. GWN ---
-    w_flat = compute_gwn_on_grid(mesh, qpts, progress=verbose)
+    w_flat = compute_gwn_on_grid(source_mesh, qpts, progress=verbose)
     w = w_flat.reshape(nx, ny, nz)
     w_min, w_max = float(w.min()), float(w.max())
     if verbose:
@@ -1423,6 +1435,27 @@ def visualize_boundary_component(mesh, args):
             print("  [GWN] 无可用 loop，跳过诊断")
         else:
             print("\n=== GWN + MC 诊断 ===")
+
+            # 方案 A：尝试加载组件 PLY 作为 GWN 计算源
+            gwn_mesh = None
+            gwn_component_ply = getattr(args, "gwn_component_ply", None)
+            if gwn_component_ply:
+                cpath = Path(gwn_component_ply)
+                if cpath.exists():
+                    try:
+                        gwn_mesh = trimesh.load(str(cpath), force="mesh",
+                                                process=False)
+                        if not isinstance(gwn_mesh, trimesh.Trimesh):
+                            gwn_mesh = gwn_mesh.dump(concatenate=True)
+                        print(f"  [GWN] 使用组件 PLY: {cpath} "
+                              f"({len(gwn_mesh.vertices)} 顶点, "
+                              f"{len(gwn_mesh.faces)} 面)")
+                    except Exception as e:
+                        print(f"  [GWN] 组件 PLY 加载失败，回退到全网格: {e}")
+                        gwn_mesh = None
+                else:
+                    print(f"  [GWN] 组件 PLY 不存在: {cpath}，回退到全网格")
+
             diag_dir = (Path(args.boundary_data_dir) / "gwn_diag"
                         / f"{effective_boundary_type}_{boundary_id}")
             try:
@@ -1432,6 +1465,7 @@ def visualize_boundary_component(mesh, args):
                     resolution=getattr(args, "gwn_diagnose_resolution", 48),
                     pad_ratio=getattr(args, "gwn_diagnose_pad_ratio", 0.2),
                     verbose=True,
+                    gwn_mesh=gwn_mesh,
                 )
                 if diag["mc_mesh"] is not None and len(diag["mc_mesh"].faces) > 0:
                     mc_vis = diag["mc_mesh"].copy()
