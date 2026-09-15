@@ -971,6 +971,45 @@ def _print_boundary_component_diagnostics(mesh, comp, boundary_type, boundary_id
             prev_set = cur_set
 
 
+def _ensure_consistent_winding(mesh, verbose=False):
+    """
+    保证网格面片绕向一致——这是 GWN 的数学前提。
+
+    对开片（非水密网格）不能使用 fix_normals（依赖体积符号）。
+    使用 fix_winding：沿面邻接图 BFS 传播一致朝向，只需可定向即可。
+
+    返回 (possibly_fixed_mesh, was_modified)：
+      - 若输入已一致，直接返回原对象、False；
+      - 否则返回一个绕向被修正的副本、True。
+    顶点位置不变，因此基于原顶点的 loop 坐标仍然有效。
+    """
+    try:
+        if mesh.is_winding_consistent:
+            if verbose:
+                print("  [WINDING] 输入网格绕向已一致，无需修正")
+            return mesh, False
+    except Exception:
+        pass
+
+    fixed = mesh.copy()
+    try:
+        trimesh.repair.fix_winding(fixed)
+    except Exception as e:
+        if verbose:
+            print(f"  [WINDING] fix_winding 失败，保留原网格: {e}")
+        return mesh, False
+
+    try:
+        consistent_after = bool(fixed.is_winding_consistent)
+    except Exception:
+        consistent_after = None
+
+    if verbose:
+        print(f"  [WINDING] 已执行 fix_winding，修正后一致={consistent_after}")
+
+    return fixed, True
+
+
 def _gwn_field_to_point_cloud(gx, gy, gz, w, stride=2,
                               vmin=None, vmax=None, alpha=140):
     """
@@ -1046,6 +1085,11 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
         tag = "组件网格" if gwn_mesh is not None else "全网格"
         print(f"  [GWN] GWN 计算源: {tag} "
               f"({len(source_mesh.vertices)} 顶点, {len(source_mesh.faces)} 面)")
+
+    # GWN 依赖有向立体角，必须先统一绕序；否则反向面片的贡献会互相抵消。
+    source_mesh, winding_fixed = _ensure_consistent_winding(
+        source_mesh, verbose=verbose
+    )
 
     # --- 1. 局部 bbox ---
     vmin = loop_pts.min(axis=0)
@@ -1263,6 +1307,7 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
         "snap_mean": snap_mean,
         "snap_max_in_voxels": (snap_max / voxel_size)
                               if np.isfinite(snap_max) and voxel_size > 0 else None,
+        "winding_fixed": bool(winding_fixed),
     }
     if verbose:
         print("  [GWN] stats:")
