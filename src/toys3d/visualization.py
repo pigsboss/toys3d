@@ -1075,12 +1075,19 @@ def _make_arrow_primitive(shaft_radius, shaft_length,
 
 def _gwn_gradient_to_arrows(gx, gy, gz, w, stride=6, length_scale=1.0,
                             color_mode="magnitude", alpha=220,
-                            min_mag_frac=0.001):
+                            min_mag_frac=0.001,
+                            mag_ref_percentile=90.0,
+                            min_len_frac=0.15,
+                            thin_r_frac=0.02):
     """
-    在体素网格上计算 GWN 标量场 w 的梯度 ∇w，按 stride 降采样后构建箭头网格。
+    Quiver 风格的 GWN 梯度箭头。
 
-    方向按 ∇w；箭头长度固定；颜色按 |∇w|（jet）或方向分量（RGB）。
-    低于 max(|∇w|)*min_mag_frac 的样本丢弃——这些位置场没有信息。
+    - 方向 = ∇w
+    - 长度 ∝ |∇w|，以该样本的 mag_ref_percentile 分位数为归一化基准；
+      最短为 base_max_len * min_len_frac（避免弱梯度塌缩成点）
+    - 粗细固定，等于 thin_r_frac * base_max_len（细）
+    - 颜色按 |∇w|（jet）或方向（RGB）
+    低于 max(|∇w|)*min_mag_frac 的样本丢弃。
 
     返回 (arrow_mesh_or_None, stats)。
     """
@@ -1093,7 +1100,6 @@ def _gwn_gradient_to_arrows(gx, gy, gz, w, stride=6, length_scale=1.0,
     dy = float(gy[1] - gy[0]) if len(gy) > 1 else 1.0
     dz = float(gz[1] - gz[0]) if len(gz) > 1 else 1.0
 
-    # np.gradient 返回 (dw/dx, dw/dy, dw/dz)，每个形状 = w.shape
     gw_x, gw_y, gw_z = np.gradient(w, dx, dy, dz)
 
     stride = max(1, int(stride))
@@ -1122,24 +1128,35 @@ def _gwn_gradient_to_arrows(gx, gy, gz, w, stride=6, length_scale=1.0,
     mags = mags[keep]
     dirs = gvec / mags[:, None]
 
+    # ---- 幅度归一化（quiver 长度因子） ----
+    mag_ref = float(np.percentile(mags, mag_ref_percentile))
+    if mag_ref < 1e-15:
+        mag_ref = max_mag
+    t = np.clip(mags / mag_ref, 0.0, 1.0)
+    t = np.maximum(t, min_len_frac)          # 短但可见
+
     sample_spacing = float(np.mean([dx, dy, dz])) * stride
-    base_len = 0.6 * sample_spacing * float(length_scale)
+    base_max_len = 0.9 * sample_spacing * float(length_scale)
+    arrow_lengths = base_max_len * t
 
-    shaft_r = 0.04 * base_len
-    head_r = 0.12 * base_len
-    head_len = 0.32 * base_len
-    shaft_len = max(base_len - head_len, 0.5 * base_len)
+    # 世界坐标中的固定细半径
+    r_world = max(thin_r_frac * base_max_len, 1e-12)
 
+    # 单位箭头：z ∈ [0, 1]，杆半径 1.0，头部半径 1.8
     base_arrow = _make_arrow_primitive(
-        shaft_r, shaft_len, head_r, head_len, sections=6,
+        shaft_radius=1.0,
+        shaft_length=0.7,
+        head_radius=1.8,
+        head_length=0.3,
+        sections=6,
     )
     base_verts = np.asarray(base_arrow.vertices, dtype=np.float64)
     base_faces = np.asarray(base_arrow.faces, dtype=np.int64)
     n_v = len(base_verts)
     n_f = len(base_faces)
 
+    # ---- 颜色 ----
     if color_mode == "magnitude":
-        t = np.clip(mags / max_mag, 0.0, 1.0)
         r = np.clip(1.5 - np.abs(4.0 * t - 3.0), 0.0, 1.0)
         g = np.clip(1.5 - np.abs(4.0 * t - 2.0), 0.0, 1.0)
         b = np.clip(1.5 - np.abs(4.0 * t - 1.0), 0.0, 1.0)
@@ -1174,16 +1191,21 @@ def _gwn_gradient_to_arrows(gx, gy, gz, w, stride=6, length_scale=1.0,
             ])
             R = np.eye(3) + vx + (vx @ vx) * ((1.0 - c) / (s * s))
 
+        # 各向异性缩放：xy 固定细，z 按该箭头长度
+        scale = np.array([r_world, r_world, float(arrow_lengths[i])])
+        verts_i = base_verts * scale
+        verts_world = verts_i @ R.T + origins[i]
+
         v0 = i * n_v
-        all_verts[v0:v0 + n_v] = base_verts @ R.T + origins[i]
+        all_verts[v0:v0 + n_v] = verts_world
 
         f0 = i * n_f
         all_faces[f0:f0 + n_f] = base_faces + v0
 
-        r, g, b = (colors[i] * 255.0).astype(np.uint8)
-        all_colors[f0:f0 + n_f, 0] = r
-        all_colors[f0:f0 + n_f, 1] = g
-        all_colors[f0:f0 + n_f, 2] = b
+        rr, gg, bb = (colors[i] * 255.0).astype(np.uint8)
+        all_colors[f0:f0 + n_f, 0] = rr
+        all_colors[f0:f0 + n_f, 1] = gg
+        all_colors[f0:f0 + n_f, 2] = bb
         all_colors[f0:f0 + n_f, 3] = a_alpha
 
     arrow_mesh = trimesh.Trimesh(
@@ -1194,8 +1216,12 @@ def _gwn_gradient_to_arrows(gx, gy, gz, w, stride=6, length_scale=1.0,
     stats = {
         "n_arrows": int(n_arrows),
         "mag_max": max_mag,
+        "mag_ref": mag_ref,
         "mag_mean_kept": float(mags.mean()),
-        "arrow_len": base_len,
+        "base_max_len": base_max_len,
+        "arrow_len_min": float(arrow_lengths.min()),
+        "arrow_len_max": float(arrow_lengths.max()),
+        "shaft_radius_world": r_world,
         "sample_spacing": sample_spacing,
     }
     return arrow_mesh, stats
@@ -1296,7 +1322,10 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
             if gradient_arrows is not None:
                 print(f"  [GWN] 梯度箭头: {gradient_stats['n_arrows']} 个箭头, "
                       f"|∇w|_max={gradient_stats['mag_max']:.4f}, "
-                      f"箭头长={gradient_stats['arrow_len']:.4f}")
+                      f"|∇w|_ref={gradient_stats['mag_ref']:.4f}, "
+                      f"长度=[{gradient_stats['arrow_len_min']:.4f}, "
+                      f"{gradient_stats['arrow_len_max']:.4f}], "
+                      f"半径={gradient_stats['shaft_radius_world']:.4f}")
             else:
                 print(f"  [GWN] 梯度箭头: 未生成 "
                       f"({gradient_stats.get('reason')})")
