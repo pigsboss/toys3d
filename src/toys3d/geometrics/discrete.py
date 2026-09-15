@@ -4,6 +4,58 @@
 """
 import numpy as np
 import trimesh
+
+try:
+    from numba import njit, prange, get_num_threads
+    _HAS_NUMBA = True
+except Exception:
+    _HAS_NUMBA = False
+
+
+if _HAS_NUMBA:
+    @njit(cache=True, fastmath=True, parallel=True)
+    def _gwn_compute_numba(v0, v1, v2, qpts):
+        """逐点遍历所有三角形的 GWN kernel（Van Oosterom–Strackee）。"""
+        N = qpts.shape[0]
+        M = v0.shape[0]
+        w = np.zeros(N, dtype=np.float64)
+        inv_4pi = 1.0 / (4.0 * np.pi)
+        for i in prange(N):
+            px = qpts[i, 0]
+            py = qpts[i, 1]
+            pz = qpts[i, 2]
+            s = 0.0
+            for j in range(M):
+                ax = v0[j, 0] - px
+                ay = v0[j, 1] - py
+                az = v0[j, 2] - pz
+                bx = v1[j, 0] - px
+                by = v1[j, 1] - py
+                bz = v1[j, 2] - pz
+                cx = v2[j, 0] - px
+                cy = v2[j, 1] - py
+                cz = v2[j, 2] - pz
+                la_sq = ax * ax + ay * ay + az * az
+                lb_sq = bx * bx + by * by + bz * bz
+                lc_sq = cx * cx + cy * cy + cz * cz
+                if la_sq < 1e-60 or lb_sq < 1e-60 or lc_sq < 1e-60:
+                    continue
+                la = np.sqrt(la_sq)
+                lb = np.sqrt(lb_sq)
+                lc = np.sqrt(lc_sq)
+                cross_x = by * cz - bz * cy
+                cross_y = bz * cx - bx * cz
+                cross_z = bx * cy - by * cx
+                num = ax * cross_x + ay * cross_y + az * cross_z
+                ab = ax * bx + ay * by + az * bz
+                bc = bx * cx + by * cy + bz * cz
+                ca = cx * ax + cy * ay + cz * az
+                den = la * lb * lc + ab * lc + bc * la + ca * lb
+                s += 2.0 * np.arctan2(num, den)
+            w[i] = s * inv_4pi
+        return w
+
+
 from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import spsolve
 
@@ -704,6 +756,18 @@ def compute_gwn_on_grid(mesh, grid_points, *, cutoff_radius=None,
     v1 = np.ascontiguousarray(verts[faces_kept[:, 1]])
     v2 = np.ascontiguousarray(verts[faces_kept[:, 2]])
     M2 = faces_kept.shape[0]
+
+    # ---- numba 并行快路径 ----
+    if _HAS_NUMBA and M2 >= 200:
+        q_c = np.ascontiguousarray(qpts, dtype=np.float64)
+        v0_c = np.ascontiguousarray(v0, dtype=np.float64)
+        v1_c = np.ascontiguousarray(v1, dtype=np.float64)
+        v2_c = np.ascontiguousarray(v2, dtype=np.float64)
+        if progress:
+            print(f"    [GWN] numba parallel "
+                  f"(threads={get_num_threads()}, M={M2}, N={N})",
+                  flush=True)
+        return _gwn_compute_numba(v0_c, v1_c, v2_c, q_c)
 
     bytes_per_sample = max(M2 * 3 * 8 * 4, 1)         # a,b,c,cross 四个 (M2,3) 数组
     target_bytes = int(target_mem_mb) * 1024 * 1024

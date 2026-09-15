@@ -905,9 +905,53 @@ def _print_boundary_component_diagnostics(mesh, comp, boundary_type, boundary_id
             prev_set = cur_set
 
 
+def _gwn_field_to_point_cloud(gx, gy, gz, w, stride=2,
+                              vmin=None, vmax=None, alpha=140):
+    """
+    将 (gx, gy, gz) 上的 GWN 场渲染为按值着色的点云（jet 风格）。
+
+    stride > 1 时按轴降采样（每个轴取 [::stride]），避免场景过密。
+    即使 MC 失败也可通过点云观察 w 场的空间分布。
+    """
+    gx = np.asarray(gx, dtype=np.float64)
+    gy = np.asarray(gy, dtype=np.float64)
+    gz = np.asarray(gz, dtype=np.float64)
+    w = np.asarray(w, dtype=np.float64)
+
+    stride = max(1, int(stride))
+    gx_s = gx[::stride]
+    gy_s = gy[::stride]
+    gz_s = gz[::stride]
+    ws = w[::stride, ::stride, ::stride]
+
+    GX, GY, GZ = np.meshgrid(gx_s, gy_s, gz_s, indexing="ij")
+    pts = np.stack([GX.ravel(), GY.ravel(), GZ.ravel()], axis=1)
+    vals = ws.ravel()
+
+    if vmin is None:
+        vmin = float(vals.min())
+    if vmax is None:
+        vmax = float(vals.max())
+    span = max(vmax - vmin, 1e-12)
+
+    t = np.clip((vals - vmin) / span, 0.0, 1.0)
+    # jet 风格：蓝 -> 青 -> 绿 -> 黄 -> 红
+    r = np.clip(1.5 - np.abs(4.0 * t - 3.0), 0.0, 1.0)
+    g = np.clip(1.5 - np.abs(4.0 * t - 2.0), 0.0, 1.0)
+    b = np.clip(1.5 - np.abs(4.0 * t - 1.0), 0.0, 1.0)
+
+    colors = np.zeros((len(pts), 4), dtype=np.uint8)
+    colors[:, 0] = (r * 255.0).astype(np.uint8)
+    colors[:, 1] = (g * 255.0).astype(np.uint8)
+    colors[:, 2] = (b * 255.0).astype(np.uint8)
+    colors[:, 3] = int(np.clip(alpha, 0, 255))
+
+    return trimesh.PointCloud(pts, colors)
+
+
 def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
                      resolution=48, pad_ratio=0.2, verbose=True,
-                     gwn_mesh=None):
+                     gwn_mesh=None, field_stride=2):
     """
     Stage 0 诊断：在给定 loop 上计算 GWN 场、MC 等值面，并导出切片 PNG。
 
@@ -916,7 +960,8 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
         传入局部组件 PLY 可大幅减少计算量。
         `loop_vertices` 始终按原始 `mesh` 的索引解释（用于提取 3D 坐标）。
 
-    返回 dict: {"mc_mesh": Trimesh|None, "stats": {...}, "slice_paths": [...]}
+    返回 dict: {"mc_mesh": Trimesh|None, "stats": {...},
+               "slice_paths": [...], "field_pc": PointCloud|None}
     """
     from scipy.spatial import cKDTree
     from skimage import measure as sk_measure
@@ -924,7 +969,8 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
     loop_vertices = [int(v) for v in loop_vertices]
     n = len(loop_vertices)
     if n < 3:
-        return {"mc_mesh": None, "stats": {"error": "loop_too_short"}, "slice_paths": []}
+        return {"mc_mesh": None, "stats": {"error": "loop_too_short"},
+                "slice_paths": [], "field_pc": None}
 
     loop_pts = np.asarray(mesh.vertices[loop_vertices], dtype=np.float64)
     loop_centroid = loop_pts.mean(axis=0)
@@ -972,6 +1018,22 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
     if verbose:
         print(f"  [GWN] w range: [{w_min:.4f}, {w_max:.4f}]  "
               f"has 0.5 transition: {bool(w_min < 0.5 < w_max)}")
+
+    # ---- 4b. GWN 场点云（即使 MC 失败也能看到场） ----
+    field_pc = None
+    try:
+        field_pc = _gwn_field_to_point_cloud(
+            gx, gy, gz, w,
+            stride=field_stride,
+            vmin=w_min, vmax=w_max,
+        )
+        if verbose:
+            print(f"  [GWN] 场点云: {len(field_pc.vertices)} 个采样点 "
+                  f"(stride={field_stride}, 颜色范围 [{w_min:.4f}, {w_max:.4f}])")
+    except Exception as e:
+        if verbose:
+            print(f"  [GWN] 场点云构建失败: {e}")
+        field_pc = None
 
     # --- 5. Marching Cubes ---
     mc_mesh = None
@@ -1141,7 +1203,12 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
         for k, v in stats.items():
             print(f"    {k}: {v}")
 
-    return {"mc_mesh": mc_mesh, "stats": stats, "slice_paths": slice_paths}
+    return {
+        "mc_mesh": mc_mesh,
+        "stats": stats,
+        "slice_paths": slice_paths,
+        "field_pc": field_pc,
+    }
 
 
 def visualize_boundary_component(mesh, args):
@@ -1466,7 +1533,18 @@ def visualize_boundary_component(mesh, args):
                     pad_ratio=getattr(args, "gwn_diagnose_pad_ratio", 0.2),
                     verbose=True,
                     gwn_mesh=gwn_mesh,
+                    field_stride=getattr(args, "gwn_field_stride", 2),
                 )
+
+                # 先加体素采样点云（GWN 场）
+                field_pc = diag.get("field_pc")
+                if field_pc is not None and len(field_pc.vertices) > 0:
+                    scene.add_geometry(field_pc)
+                    print(f"  [GWN] 场点云已叠加: "
+                          f"{len(field_pc.vertices)} 个采样点 "
+                          f"(jet: 蓝=min, 红=max)")
+
+                # 再加 MC 等值面
                 if diag["mc_mesh"] is not None and len(diag["mc_mesh"].faces) > 0:
                     mc_vis = diag["mc_mesh"].copy()
                     mc_vis.visual.face_colors = [255, 80, 80, 170]

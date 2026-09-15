@@ -1352,6 +1352,13 @@ def main():
              "extract_components 生成的局部网格）。",
     )
     parser.add_argument(
+        "--gwn-field-stride",
+        type=int,
+        default=2,
+        help="GWN 场点云降采样步长。1=全部（48³=110k 点，慢），"
+             "2=每轴 24³=13.8k 点（默认），4=每轴 12³=1.7k 点（最快）",
+    )
+    parser.add_argument(
         "--print-camera-info",
         action="store_true",
         help="在可视化窗口关闭后输出窗口大小、摄像机位置/朝向等参数"
