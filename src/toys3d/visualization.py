@@ -1054,9 +1054,158 @@ def _gwn_field_to_point_cloud(gx, gy, gz, w, stride=2,
     return trimesh.PointCloud(pts, colors)
 
 
+def _make_arrow_primitive(shaft_radius, shaft_length,
+                          head_radius, head_length, sections=6):
+    """
+    沿 +Z 轴构造箭头（圆柱 + 圆锥）。底端在原点，箭尖在
+    z = shaft_length + head_length。
+    """
+    shaft = trimesh.creation.cylinder(
+        radius=shaft_radius, height=shaft_length, sections=sections,
+    )
+    shaft.apply_translation([0.0, 0.0, shaft_length / 2.0])
+
+    head = trimesh.creation.cone(
+        radius=head_radius, height=head_length, sections=sections,
+    )
+    head.apply_translation([0.0, 0.0, shaft_length + head_length / 2.0])
+
+    return trimesh.util.concatenate([shaft, head])
+
+
+def _gwn_gradient_to_arrows(gx, gy, gz, w, stride=6, length_scale=1.0,
+                            color_mode="magnitude", alpha=220,
+                            min_mag_frac=0.05):
+    """
+    在体素网格上计算 GWN 标量场 w 的梯度 ∇w，按 stride 降采样后构建箭头网格。
+
+    方向按 ∇w；箭头长度固定；颜色按 |∇w|（jet）或方向分量（RGB）。
+    低于 max(|∇w|)*min_mag_frac 的样本丢弃——这些位置场没有信息。
+
+    返回 (arrow_mesh_or_None, stats)。
+    """
+    gx = np.asarray(gx, dtype=np.float64)
+    gy = np.asarray(gy, dtype=np.float64)
+    gz = np.asarray(gz, dtype=np.float64)
+    w = np.asarray(w, dtype=np.float64)
+
+    dx = float(gx[1] - gx[0]) if len(gx) > 1 else 1.0
+    dy = float(gy[1] - gy[0]) if len(gy) > 1 else 1.0
+    dz = float(gz[1] - gz[0]) if len(gz) > 1 else 1.0
+
+    # np.gradient 返回 (dw/dx, dw/dy, dw/dz)，每个形状 = w.shape
+    gw_x, gw_y, gw_z = np.gradient(w, dx, dy, dz)
+
+    stride = max(1, int(stride))
+    gx_s = gx[::stride]
+    gy_s = gy[::stride]
+    gz_s = gz[::stride]
+    gwx_s = gw_x[::stride, ::stride, ::stride]
+    gwy_s = gw_y[::stride, ::stride, ::stride]
+    gwz_s = gw_z[::stride, ::stride, ::stride]
+
+    GX, GY, GZ = np.meshgrid(gx_s, gy_s, gz_s, indexing="ij")
+    origins = np.stack([GX.ravel(), GY.ravel(), GZ.ravel()], axis=1)
+    gvec = np.stack([gwx_s.ravel(), gwy_s.ravel(), gwz_s.ravel()], axis=1)
+
+    mags = np.linalg.norm(gvec, axis=1)
+    max_mag = float(mags.max()) if len(mags) else 0.0
+    if max_mag < 1e-15:
+        return None, {"reason": "zero_gradient", "n_arrows": 0}
+
+    keep = mags > min_mag_frac * max_mag
+    if not keep.any():
+        return None, {"reason": "all_below_threshold", "n_arrows": 0}
+
+    origins = origins[keep]
+    gvec = gvec[keep]
+    mags = mags[keep]
+    dirs = gvec / mags[:, None]
+
+    sample_spacing = float(np.mean([dx, dy, dz])) * stride
+    base_len = 0.6 * sample_spacing * float(length_scale)
+
+    shaft_r = 0.04 * base_len
+    head_r = 0.12 * base_len
+    head_len = 0.32 * base_len
+    shaft_len = max(base_len - head_len, 0.5 * base_len)
+
+    base_arrow = _make_arrow_primitive(
+        shaft_r, shaft_len, head_r, head_len, sections=6,
+    )
+    base_verts = np.asarray(base_arrow.vertices, dtype=np.float64)
+    base_faces = np.asarray(base_arrow.faces, dtype=np.int64)
+    n_v = len(base_verts)
+    n_f = len(base_faces)
+
+    if color_mode == "magnitude":
+        t = np.clip(mags / max_mag, 0.0, 1.0)
+        r = np.clip(1.5 - np.abs(4.0 * t - 3.0), 0.0, 1.0)
+        g = np.clip(1.5 - np.abs(4.0 * t - 2.0), 0.0, 1.0)
+        b = np.clip(1.5 - np.abs(4.0 * t - 1.0), 0.0, 1.0)
+        colors = np.stack([r, g, b], axis=1)
+    elif color_mode == "direction":
+        colors = (dirs + 1.0) * 0.5
+    else:
+        colors = np.full((len(origins), 3), 0.7)
+
+    n_arrows = len(origins)
+    all_verts = np.empty((n_arrows * n_v, 3), dtype=np.float64)
+    all_faces = np.empty((n_arrows * n_f, 3), dtype=np.int64)
+    all_colors = np.empty((n_arrows * n_f, 4), dtype=np.uint8)
+
+    z_axis = np.array([0.0, 0.0, 1.0])
+    a_alpha = int(np.clip(alpha, 0, 255))
+
+    for i in range(n_arrows):
+        d = dirs[i]
+        c = float(np.dot(z_axis, d))
+        if c > 1.0 - 1e-10:
+            R = np.eye(3)
+        elif c < -1.0 + 1e-10:
+            R = np.diag([1.0, -1.0, -1.0])
+        else:
+            v = np.cross(z_axis, d)
+            s = float(np.linalg.norm(v))
+            vx = np.array([
+                [0.0, -v[2], v[1]],
+                [v[2], 0.0, -v[0]],
+                [-v[1], v[0], 0.0],
+            ])
+            R = np.eye(3) + vx + (vx @ vx) * ((1.0 - c) / (s * s))
+
+        v0 = i * n_v
+        all_verts[v0:v0 + n_v] = base_verts @ R.T + origins[i]
+
+        f0 = i * n_f
+        all_faces[f0:f0 + n_f] = base_faces + v0
+
+        r, g, b = (colors[i] * 255.0).astype(np.uint8)
+        all_colors[f0:f0 + n_f, 0] = r
+        all_colors[f0:f0 + n_f, 1] = g
+        all_colors[f0:f0 + n_f, 2] = b
+        all_colors[f0:f0 + n_f, 3] = a_alpha
+
+    arrow_mesh = trimesh.Trimesh(
+        vertices=all_verts, faces=all_faces, process=False,
+    )
+    arrow_mesh.visual.face_colors = all_colors
+
+    stats = {
+        "n_arrows": int(n_arrows),
+        "mag_max": max_mag,
+        "mag_mean_kept": float(mags.mean()),
+        "arrow_len": base_len,
+        "sample_spacing": sample_spacing,
+    }
+    return arrow_mesh, stats
+
+
 def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
                      resolution=48, pad_ratio=0.2, verbose=True,
-                     gwn_mesh=None, field_stride=2):
+                     gwn_mesh=None, field_stride=2,
+                     gradient_stride=6, gradient_scale=1.0,
+                     gradient_color_mode="magnitude"):
     """
     Stage 0 诊断：在给定 loop 上计算 GWN 场、MC 等值面，并导出切片 PNG。
 
@@ -1066,7 +1215,8 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
         `loop_vertices` 始终按原始 `mesh` 的索引解释（用于提取 3D 坐标）。
 
     返回 dict: {"mc_mesh": Trimesh|None, "stats": {...},
-               "slice_paths": [...], "field_pc": PointCloud|None}
+               "slice_paths": [...], "field_pc": PointCloud|None,
+               "gradient_arrows": Trimesh|None, "gradient_stats": {...}}
     """
     from scipy.spatial import cKDTree
     from skimage import measure as sk_measure
@@ -1075,7 +1225,8 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
     n = len(loop_vertices)
     if n < 3:
         return {"mc_mesh": None, "stats": {"error": "loop_too_short"},
-                "slice_paths": [], "field_pc": None}
+                "slice_paths": [], "field_pc": None,
+                "gradient_arrows": None, "gradient_stats": {"n_arrows": 0}}
 
     loop_pts = np.asarray(mesh.vertices[loop_vertices], dtype=np.float64)
     loop_centroid = loop_pts.mean(axis=0)
@@ -1128,6 +1279,29 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
     if verbose:
         print(f"  [GWN] w range: [{w_min:.4f}, {w_max:.4f}]  "
               f"has 0.5 transition: {bool(w_min < 0.5 < w_max)}")
+
+    # ---- 4a. GWN 梯度场箭头 ----
+    gradient_arrows = None
+    gradient_stats = {"n_arrows": 0}
+    try:
+        gradient_arrows, gradient_stats = _gwn_gradient_to_arrows(
+            gx, gy, gz, w,
+            stride=int(gradient_stride),
+            length_scale=float(gradient_scale),
+            color_mode=str(gradient_color_mode),
+        )
+        if verbose:
+            if gradient_arrows is not None:
+                print(f"  [GWN] 梯度箭头: {gradient_stats['n_arrows']} 个箭头, "
+                      f"|∇w|_max={gradient_stats['mag_max']:.4f}, "
+                      f"箭头长={gradient_stats['arrow_len']:.4f}")
+            else:
+                print(f"  [GWN] 梯度箭头: 未生成 "
+                      f"({gradient_stats.get('reason')})")
+    except Exception as e:
+        if verbose:
+            print(f"  [GWN] 梯度箭头构建失败: {e}")
+        gradient_arrows = None
 
     # ---- 4b. GWN 场点云（即使 MC 失败也能看到场） ----
     field_pc = None
@@ -1319,6 +1493,8 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
         "stats": stats,
         "slice_paths": slice_paths,
         "field_pc": field_pc,
+        "gradient_arrows": gradient_arrows,
+        "gradient_stats": gradient_stats,
     }
 
 
@@ -1644,7 +1820,9 @@ def visualize_boundary_component(mesh, args):
                     pad_ratio=getattr(args, "gwn_diagnose_pad_ratio", 0.2),
                     verbose=True,
                     gwn_mesh=gwn_mesh,
-                    field_stride=getattr(args, "gwn_field_stride", 2),
+                    field_stride=getattr(args, "gwn_field_stride", 4),
+                    gradient_stride=getattr(args, "gwn_gradient_stride", 6),
+                    gradient_scale=getattr(args, "gwn_gradient_scale", 1.0),
                 )
 
                 # 先加体素采样点云（GWN 场）
@@ -1654,6 +1832,15 @@ def visualize_boundary_component(mesh, args):
                     print(f"  [GWN] 场点云已叠加: "
                           f"{len(field_pc.vertices)} 个采样点 "
                           f"(jet: 蓝=min, 红=max)")
+
+                # 加梯度箭头
+                arrows = diag.get("gradient_arrows")
+                gstats = diag.get("gradient_stats") or {}
+                if arrows is not None and len(arrows.faces) > 0:
+                    scene.add_geometry(arrows)
+                    print(f"  [GWN] 梯度箭头已叠加: "
+                          f"{gstats.get('n_arrows')} 个 "
+                          f"(jet: 蓝=|∇w| 小, 红=|∇w| 大)")
 
                 # 再加 MC 等值面
                 if diag["mc_mesh"] is not None and len(diag["mc_mesh"].faces) > 0:

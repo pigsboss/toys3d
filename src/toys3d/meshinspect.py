@@ -1360,6 +1360,20 @@ def main():
              "8=每轴 6³=216 点（最快）",
     )
     parser.add_argument(
+        "--gwn-gradient-stride",
+        type=int,
+        default=6,
+        help="GWN 梯度箭头降采样步长。4=每轴 12³=1728 箭头（密），"
+             "6=每轴 8³=512 箭头（默认，可读），"
+             "8=每轴 6³=216 箭头（稀疏）",
+    )
+    parser.add_argument(
+        "--gwn-gradient-scale",
+        type=float,
+        default=1.0,
+        help="GWN 梯度箭头长度缩放系数（默认 1.0，约为体素步距的 0.6 倍）",
+    )
+    parser.add_argument(
         "--print-camera-info",
         action="store_true",
         help="在可视化窗口关闭后输出窗口大小、摄像机位置/朝向等参数"
