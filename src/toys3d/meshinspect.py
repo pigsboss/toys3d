@@ -1383,6 +1383,39 @@ def main():
              "0 则保留全部节点。",
     )
     parser.add_argument(
+        "--gwn-adaptive",
+        action="store_true",
+        help="启用分层自适应（AMR）GWN 采样替代均匀网格（配合 --gwn-diagnose 使用）。"
+             "L0 覆盖 loop bbox，逐层收拢到 |w-0.5|<delta_w 的活跃体素附近并加倍分辨率；"
+             "各层按 L0=蓝 / L1=绿 / L2=黄 / L3=红 着色。",
+    )
+    parser.add_argument(
+        "--gwn-adaptive-base-res",
+        type=int,
+        default=16,
+        help="AMR 第 0 层每轴分辨率（默认 16）。配合 max-level=3 时阶梯为 "
+             "16 → 32 → 64 → 128。",
+    )
+    parser.add_argument(
+        "--gwn-adaptive-max-level",
+        type=int,
+        default=3,
+        help="AMR 最大层序号（含 L0，默认 3，即共 4 层）。",
+    )
+    parser.add_argument(
+        "--gwn-adaptive-delta-w",
+        type=float,
+        default=0.1,
+        help="AMR 活跃体素判定阈值：|w - 0.5| < delta_w（默认 0.1）。"
+             "若 L3 的 bbox 未明显收拢，可提高到 0.2。",
+    )
+    parser.add_argument(
+        "--gwn-adaptive-arrow-stride",
+        type=int,
+        default=2,
+        help="AMR 箭头的基准降采样步长（第 L 层实际用 stride * 2^L），默认 2。",
+    )
+    parser.add_argument(
         "--print-camera-info",
         action="store_true",
         help="在可视化窗口关闭后输出窗口大小、摄像机位置/朝向等参数"
