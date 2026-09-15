@@ -1354,9 +1354,10 @@ def main():
     parser.add_argument(
         "--gwn-field-stride",
         type=int,
-        default=2,
+        default=4,
         help="GWN 场点云降采样步长。1=全部（48³=110k 点，慢），"
-             "2=每轴 24³=13.8k 点（默认），4=每轴 12³=1.7k 点（最快）",
+             "2=每轴 24³=13.8k 点，4=每轴 12³=1.7k 点（默认，最清晰），"
+             "8=每轴 6³=216 点（最快）",
     )
     parser.add_argument(
         "--print-camera-info",

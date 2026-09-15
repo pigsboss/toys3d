@@ -742,19 +742,85 @@ def _try_get_trimesh_vedo_viewer():
 
 
 def _show_scene_with_vedo(scene):
-    """使用 vedo 直接显示 trimesh.Scene，并返回相机信息。"""
+    """
+    使用 vedo 逐几何显示 trimesh.Scene，保留 PointCloud。
+
+    与原实现（先 scene.to_geometry() 合并）相比，本版：
+      - 遍历 scene.geometry，按类型分派到 vedo.Points / vedo.Mesh；
+      - 对每个几何手动应用 scene graph 中的节点变换（居中平移等）；
+      - PointCloud 的 vertex_colors 传给 vedo.Points 的 pointcolors。
+
+    返回相机信息 dict 或空 dict。
+    """
     import vedo
 
-    merged = scene.to_geometry()
-    actor = vedo.Mesh(merged)
+    actors = []
 
-    if (hasattr(merged.visual, "face_colors") and
-            merged.visual.face_colors.shape[0] == len(merged.faces)):
-        colors = np.asarray(merged.visual.face_colors)
-        actor.cellcolors = colors[:, :3]
+    for name, geom in scene.geometry.items():
+        # 应用节点变换（scene.copy() 时的居中平移就在这里面）
+        try:
+            transform = scene.graph.get(name)[0]
+        except Exception:
+            transform = None
+        if transform is None:
+            transform = np.eye(4)
+        transform = np.asarray(transform, dtype=np.float64)
+
+        # ---- PointCloud ----
+        if isinstance(geom, trimesh.PointCloud):
+            pts = np.asarray(geom.vertices, dtype=np.float64)
+            if pts.shape[0] == 0:
+                continue
+            pts_w = trimesh.transform_points(pts, transform)
+            vp = vedo.Points(pts_w, r=4)
+
+            colors = None
+            vis = getattr(geom, "visual", None)
+            if vis is not None:
+                try:
+                    vc = np.asarray(vis.vertex_colors)
+                    if vc.shape[0] == pts_w.shape[0] and vc.shape[1] >= 3:
+                        colors = vc[:, :3]
+                except Exception:
+                    colors = None
+            if colors is not None:
+                vp.pointcolors = colors
+            actors.append(vp)
+            continue
+
+        # ---- Trimesh ----
+        if isinstance(geom, trimesh.Trimesh):
+            if len(geom.faces) == 0:
+                continue
+            m = geom.copy()
+            if not np.allclose(transform, np.eye(4)):
+                m.apply_transform(transform)
+            actor = vedo.Mesh(m)
+            try:
+                fc = np.asarray(m.visual.face_colors)
+                if fc.shape[0] == len(m.faces):
+                    actor.cellcolors = fc[:, :3]
+                    if fc.shape[1] == 4:
+                        a0 = int(fc[0, 3])
+                        if np.all(fc[:, 3] == a0):
+                            actor.alpha(float(a0) / 255.0)
+            except Exception:
+                pass
+            actors.append(actor)
+            continue
+
+        # ---- 其它几何：尽力而为 ----
+        try:
+            actors.append(vedo.Mesh(geom))
+        except Exception:
+            pass
+
+    if not actors:
+        print("[WARN] 场景为空，无可显示几何")
+        return {}
 
     plt = vedo.Plotter()
-    plt.show(actor, interactive=True)
+    plt.show(actors, interactive=True)
 
     return _capture_vedo_camera_info(plt)
 
