@@ -1075,7 +1075,7 @@ def _make_arrow_primitive(shaft_radius, shaft_length,
 
 def _gwn_gradient_to_arrows(gx, gy, gz, w, stride=6, length_scale=1.0,
                             color_mode="magnitude", alpha=220,
-                            min_mag_frac=0.05):
+                            min_mag_frac=0.001):
     """
     在体素网格上计算 GWN 标量场 w 的梯度 ∇w，按 stride 降采样后构建箭头网格。
 
@@ -1205,7 +1205,8 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
                      resolution=48, pad_ratio=0.2, verbose=True,
                      gwn_mesh=None, field_stride=2,
                      gradient_stride=6, gradient_scale=1.0,
-                     gradient_color_mode="magnitude"):
+                     gradient_color_mode="magnitude",
+                     gradient_min_mag_frac=0.001):
     """
     Stage 0 诊断：在给定 loop 上计算 GWN 场、MC 等值面，并导出切片 PNG。
 
@@ -1289,6 +1290,7 @@ def _gwn_mc_diagnose(mesh, loop_vertices, output_dir=None,
             stride=int(gradient_stride),
             length_scale=float(gradient_scale),
             color_mode=str(gradient_color_mode),
+            min_mag_frac=float(gradient_min_mag_frac),
         )
         if verbose:
             if gradient_arrows is not None:
@@ -1823,6 +1825,9 @@ def visualize_boundary_component(mesh, args):
                     field_stride=getattr(args, "gwn_field_stride", 4),
                     gradient_stride=getattr(args, "gwn_gradient_stride", 6),
                     gradient_scale=getattr(args, "gwn_gradient_scale", 1.0),
+                    gradient_min_mag_frac=getattr(
+                        args, "gwn_gradient_min_mag_frac", 0.001
+                    ),
                 )
 
                 # 先加体素采样点云（GWN 场）

@@ -1374,6 +1374,15 @@ def main():
         help="GWN 梯度箭头长度缩放系数（默认 1.0，约为体素步距的 0.6 倍）",
     )
     parser.add_argument(
+        "--gwn-gradient-min-mag-frac",
+        type=float,
+        default=0.001,
+        help="GWN 梯度箭头的最小 |∇w| 相对阈值（相对于该样本的 |∇w|_max）。"
+             "0.05 会只保留紧贴网格表面的薄带（少量箭头）；"
+             "0.001（默认）保留绝大多数采样点，便于观察梯度方向分布；"
+             "0 则保留全部节点。",
+    )
+    parser.add_argument(
         "--print-camera-info",
         action="store_true",
         help="在可视化窗口关闭后输出窗口大小、摄像机位置/朝向等参数"
