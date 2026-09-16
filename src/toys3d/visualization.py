@@ -2103,6 +2103,8 @@ def _stage4_topology_and_snap(loop_pts, patch_mesh,
         "n_components": 0,
         "chi_per_component": [],
         "main_component_index": None,
+        "main_component_score": None,       # 新增：主分量的对称 Hausdorff 值
+        "component_hausdorff": [],          # 新增：每个分量的对称 Hausdorff 值
         "outer_ring_edges": 0,
         "snap_dist_max": float("nan"),
         "snap_dist_mean": float("nan"),
@@ -2131,44 +2133,77 @@ def _stage4_topology_and_snap(loop_pts, patch_mesh,
     if not comps:
         return out
 
-    loop_centroid = loop_pts.mean(axis=0)
-    d_comps = [
-        float(np.linalg.norm(
-            np.asarray(c.vertices, dtype=np.float64).mean(axis=0)
-            - loop_centroid
-        ))
-        for c in comps
-    ]
-    main_idx = int(np.argmin(d_comps))
-    out["main_component_index"] = main_idx
-    main = comps[main_idx]
+    def _component_boundary_info(comp):
+        """
+        计算分量的边界顶点：
+          - 只被一个面共享的边的顶点集合；
+          - 同时返回 edge_map（用于 outer_ring 计数）；
+          - 若分量水密（无边界边），返回全部顶点作为"边界"，
+            此时 Hausdorff 退化为全点云比较。
+        """
+        em = {}
+        for f in np.asarray(comp.faces, dtype=np.int64):
+            a, b, c = int(f[0]), int(f[1]), int(f[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                key = (u, v) if u < v else (v, u)
+                em[key] = em.get(key, 0) + 1
 
-    # 外环边计数
-    em = {}
-    for f in np.asarray(main.faces, dtype=np.int64):
-        a, b, c = int(f[0]), int(f[1]), int(f[2])
-        for u, v in ((a, b), (b, c), (c, a)):
-            key = (u, v) if u < v else (v, u)
-            em[key] = em.get(key, 0) + 1
-    out["outer_ring_edges"] = int(sum(1 for cnt in em.values() if cnt == 1))
+        boundary_verts_set = set()
+        for (a, b), cnt in em.items():
+            if cnt == 1:
+                boundary_verts_set.add(a)
+                boundary_verts_set.add(b)
+
+        outer_ring_cnt = int(sum(1 for cnt in em.values() if cnt == 1))
+
+        if not boundary_verts_set:
+            pts = np.asarray(comp.vertices, dtype=np.float64)
+        else:
+            idx = np.array(sorted(boundary_verts_set), dtype=np.int64)
+            pts = np.asarray(comp.vertices, dtype=np.float64)[idx]
+
+        return pts, outer_ring_cnt
+
+    # 主分量选择：以"边界 ↔ loop"的对称 Hausdorff 距离最小者为 cap-like。
+    # 原判据（分量质心与 loop 质心距离最小）会挑到"cap + shell 连成一体"
+    # 的袜套状合体分量（其 outer_ring 远大于 loop 边数，见 Stage 4d 报告）。
+    # 对称 Hausdorff 与目标"以 loop 为边界的盘"直接对齐：
+    #   - 真正的 cap：两侧距离都 ≈ 0；
+    #   - 沿网格表面延伸的 shell：boundary → loop 方向较大，被排除。
+    loop_tree = cKDTree(loop_pts)
+    infos = []
+    hausdorffs = []
+    for c in comps:
+        bpts, outer_ring_cnt = _component_boundary_info(c)
+        if len(bpts) == 0:
+            infos.append({"boundary_pts": None, "tree": None,
+                          "outer_ring": outer_ring_cnt, "d_loop": None})
+            hausdorffs.append(np.inf)
+            continue
+        btree = cKDTree(bpts)
+        d_lb, _ = btree.query(loop_pts)         # loop → boundary
+        d_bl, _ = loop_tree.query(bpts)         # boundary → loop
+        h = float(max(d_lb.max(), d_bl.max()))
+        infos.append({"boundary_pts": bpts, "tree": btree,
+                      "outer_ring": outer_ring_cnt, "d_loop": d_lb})
+        hausdorffs.append(h)
+
+    out["component_hausdorff"] = [float(h) for h in hausdorffs]
+    main_idx = int(np.argmin(hausdorffs))
+    out["main_component_index"] = main_idx
+    out["main_component_score"] = float(hausdorffs[main_idx])
+    main = comps[main_idx]
+    info = infos[main_idx]
+    out["outer_ring_edges"] = int(info["outer_ring"])
 
     if len(main.vertices) == 0:
         return out
 
-    # 只组装边界顶点集
-    boundary_verts_set = set()
-    for (a, b), cnt in em.items():
-        if cnt == 1:
-            boundary_verts_set.add(a)
-            boundary_verts_set.add(b)
-    boundary_verts = np.array(sorted(boundary_verts_set), dtype=np.int64)
-
-    if len(boundary_verts) == 0:
+    boundary_pts = info["boundary_pts"]
+    if boundary_pts is None or len(boundary_pts) == 0:
         boundary_pts = np.asarray(main.vertices, dtype=np.float64)
-    else:
-        boundary_pts = np.asarray(main.vertices, dtype=np.float64)[boundary_verts]
 
-    tree = cKDTree(boundary_pts)
+    tree = info["tree"] if info["tree"] is not None else cKDTree(boundary_pts)
     d_loop, nn_idx = tree.query(loop_pts)
 
     out["snap_dist_max"] = float(np.max(d_loop))
@@ -2211,6 +2246,14 @@ def _print_gwn_stage4cd(mc_stats, topo_stats, verbose=True):
     ts = topo_stats
     print(f"  n_components       = {ts['n_components']}")
     print(f"  chi_per_component  = {ts['chi_per_component']}")
+    hs = ts.get("component_hausdorff") or []
+    if hs:
+        hs_str = ", ".join(f"{h:.4f}" for h in hs[:8])
+        extra = "" if len(hs) <= 8 else f", ...(+{len(hs) - 8})"
+        print(f"  component_hausdorff = [{hs_str}{extra}]")
+    mcs = ts.get("main_component_score")
+    if mcs is not None:
+        print(f"  main_component_score = {mcs:.6f}")
     print(f"  outer_ring_edges   = {ts['outer_ring_edges']}")
 
     cov_flag = "OK" if ts['n_components'] == 1 else "WARN"
