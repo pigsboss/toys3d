@@ -1417,6 +1417,29 @@ def main():
         help="AMR 箭头的基准降采样步长（第 L 层实际用 stride * 2^L），默认 2。",
     )
     parser.add_argument(
+        "--gwn-adaptive-distance-factor",
+        type=float,
+        default=20.0,
+        help="AMR 空间锚定：只在距 loop 小于 distance_factor × loop 中位边长的"
+             "范围内选活跃体素（默认 20）。这是必要的——GWN 梯度在整块网格"
+             "表面附近都显著，若无此约束，全部表面都会被加密。"
+             "设为 0 或负值禁用。",
+    )
+    parser.add_argument(
+        "--gwn-adaptive-cube-mode",
+        choices=["active", "leaves"],
+        default="active",
+        help="AMR 立方体显示模式。active=显示每层被选中的活跃立方体；"
+             "leaves=只显示不再细分的叶子立方体。",
+    )
+    parser.add_argument(
+        "--gwn-adaptive-cube-stride",
+        type=int,
+        default=1,
+        help="AMR 立方体降采样步长（默认 1，全部显示）。"
+             "数量太多时可设 2/4/8。",
+    )
+    parser.add_argument(
         "--print-camera-info",
         action="store_true",
         help="在可视化窗口关闭后输出窗口大小、摄像机位置/朝向等参数"

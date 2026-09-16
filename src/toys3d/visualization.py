@@ -1248,381 +1248,426 @@ _LEVEL_PALETTE = np.array([
 ], dtype=np.uint8)
 
 
-def _compute_adaptive_gwn_field(mesh, loop_pts, base_res=16, max_level=3,
-                                refine_ratio=0.1, pad_ratio=0.2, verbose=True):
+def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
+                                   refine_ratio=0.1, pad_ratio=0.2,
+                                   distance_factor=20.0, verbose=True):
     """
-    分层自适应 GWN 采样：在 |∇w| 排名前 refine_ratio 比例的体素附近逐层加密。
+    真正的 octree AMR GWN 采样：逐层只对活跃体素细分。
 
-    Parameters
-    ----------
-    mesh : trimesh.Trimesh
-        GWN 计算源（必须是绕向一致的有向网格）。
-    loop_pts : (N, 3) ndarray
-        孔洞边界环的 3D 坐标（用于确定 L0 bbox）。
-    base_res : int
-        L0 每轴分辨率。
-    max_level : int
-        最大层序号。base_res=16, max_level=3 时分辨率阶梯为
-        16 → 32 → 64 → 128。
-    refine_ratio : float in (0, 1]
-        每层保留 |∇w| 前 refine_ratio 比例的体素作为下一层的采样域。
-        尺度无关——只有梯度排序在起作用，不依赖 w 的绝对标度与绝对阈值。
-    pad_ratio : float
-        L0 bbox 相对 loop bbox 每侧外扩比例。
-    verbose : bool
+    绝对细网格：R = base_res * 2^max_level 单元/轴。
+    层级 ℓ 立方体边长 = 2^(max_level-ℓ) 单元。
 
-    Returns
-    -------
-    dict
-        {
-          "levels":  list[dict],  每层 {"level","res","g","w","active_mask",
-                                       "bbox","n_active","n_total",
-                                       "w_min","w_max"}
-          "bbox":    (bmin, bmax)  L0 使用的 bbox
-          "loop_centroid": (3,) ndarray
-        }
+    distance_factor : float or None
+        空间锚定。只在距 loop 小于 distance_factor × loop 中位边长
+        的范围内选活跃体素。设为 None 或 <=0 时禁用。
     """
     loop_pts = np.asarray(loop_pts, dtype=np.float64)
-    if loop_pts.ndim != 2 or loop_pts.shape[1] != 3 or len(loop_pts) == 0:
-        raise ValueError("loop_pts must be (N,3)")
-
     vmin = loop_pts.min(axis=0)
     vmax = loop_pts.max(axis=0)
-    extent = np.maximum(vmax - vmin, 1e-9)
-    pad = float(pad_ratio * float(extent.max()))
-    bmin0 = vmin - pad
-    bmax0 = vmax + pad
-    loop_centroid = loop_pts.mean(axis=0)
+    ext = vmax - vmin
+    pad = float(pad_ratio * float(ext.max()))
+    bmin = vmin - pad
+    bmax = vmax + pad
+    bbox_size = bmax - bmin
+
+    base = int(base_res)
+    K = 2 ** int(max_level)
+    R_cells = base * K
+    dx = bbox_size / R_cells           # (3,)
+
+    # 稀疏 w 缓存
+    w_cache = {}
+
+    def _world_from_abs(ix, iy, iz):
+        return bmin + np.array([ix, iy, iz], dtype=np.float64) * dx
+
+    def _ensure_sampled(indices):
+        need = [idx for idx in indices if idx not in w_cache]
+        if not need:
+            return
+        pts = np.array([_world_from_abs(*idx) for idx in need],
+                       dtype=np.float64)
+        ws = compute_gwn_on_grid(mesh, pts, progress=False)
+        for idx, wv in zip(need, ws):
+            w_cache[idx] = float(wv)
+
+    # 空间锚定
+    loop_tree = None
+    R_max = None
+    if distance_factor is not None and float(distance_factor) > 0:
+        from scipy.spatial import cKDTree
+        el = np.linalg.norm(loop_pts - np.roll(loop_pts, -1, axis=0), axis=1)
+        med_edge = float(np.median(el))
+        R_max = float(distance_factor) * max(med_edge, 1e-9)
+        loop_tree = cKDTree(loop_pts)
+        if verbose:
+            print(f"  [AMR] loop_median_edge={med_edge:.6f}, "
+                  f"distance_factor={distance_factor}, R_max={R_max:.6f}",
+                  flush=True)
 
     levels_data = []
-    cur_bmin = bmin0.copy()
-    cur_bmax = bmax0.copy()
-    res = int(base_res)
 
+    # ---------------- L0 ----------------
+    step0 = K
+    corner_idx = []
+    for i in range(base + 1):
+        for j in range(base + 1):
+            for k in range(base + 1):
+                corner_idx.append((i * K, j * K, k * K))
+    _ensure_sampled(corner_idx)
+
+    cells_list = []
+    corners_list = []
+    for i in range(base):
+        for j in range(base):
+            for k in range(base):
+                cells_list.append((i, j, k))
+                cv = []
+                for di in (0, 1):
+                    for dj in (0, 1):
+                        for dk in (0, 1):
+                            cv.append(w_cache[
+                                ((i + di) * K, (j + dj) * K, (k + dk) * K)
+                            ])
+                corners_list.append(cv)
+
+    cur_cells = np.array(cells_list, dtype=np.int64)
+    cur_corners = np.array(corners_list, dtype=np.float64)
+    cur_step = int(step0)
+
+    # ---------------- 逐层 ----------------
     for level in range(int(max_level) + 1):
-        nx = ny = nz = int(res)
-        gx = np.linspace(cur_bmin[0], cur_bmax[0], nx)
-        gy = np.linspace(cur_bmin[1], cur_bmax[1], ny)
-        gz = np.linspace(cur_bmin[2], cur_bmax[2], nz)
+        n = len(cur_cells)
+        if n == 0:
+            break
+        cell_side = cur_step * dx
+        side_scalar = float(cell_side.mean())
 
-        GX, GY, GZ = np.meshgrid(gx, gy, gz, indexing="ij")
-        qpts = np.stack([GX.ravel(), GY.ravel(), GZ.ravel()], axis=1)
+        c = cur_corners.reshape(n, 2, 2, 2)
+        gx = (c[:, 1, :, :].mean(axis=(1, 2))
+              - c[:, 0, :, :].mean(axis=(1, 2))) / max(float(cell_side[0]), 1e-15)
+        gy = (c[:, :, 1, :].mean(axis=(1, 2))
+              - c[:, :, 0, :].mean(axis=(1, 2))) / max(float(cell_side[1]), 1e-15)
+        gz = (c[:, :, :, 1].mean(axis=(1, 2))
+              - c[:, :, :, 0].mean(axis=(1, 2))) / max(float(cell_side[2]), 1e-15)
+        grad_vec = np.stack([gx, gy, gz], axis=1)
+        grad_mag = np.linalg.norm(grad_vec, axis=1)
+        w_mean = cur_corners.mean(axis=1)
 
-        w_flat = compute_gwn_on_grid(mesh, qpts, progress=False)
-        w = w_flat.reshape(nx, ny, nz)
+        # 空间锚定
+        if loop_tree is not None:
+            centers_world = bmin[None, :] + (cur_cells + 0.5) * cell_side[None, :]
+            d_loop, _ = loop_tree.query(centers_world)
+            near = d_loop < R_max
+        else:
+            near = np.ones(n, dtype=bool)
 
-        dx_l = float(gx[1] - gx[0]) if len(gx) > 1 else 1.0
-        dy_l = float(gy[1] - gy[0]) if len(gy) > 1 else 1.0
-        dz_l = float(gz[1] - gz[0]) if len(gz) > 1 else 1.0
-
-        gw_x, gw_y, gw_z = np.gradient(w, dx_l, dy_l, dz_l)
-        grad_mag = np.sqrt(gw_x * gw_x + gw_y * gw_y + gw_z * gw_z)
-
+        # 相对判据
         r = float(refine_ratio)
-        if r <= 0.0 or r >= 1.0:
-            active_mask = np.ones_like(w, dtype=bool)
+        if r <= 0.0 or not near.any():
+            active = np.zeros(n, dtype=bool)
+            thresh = float("nan")
+        elif r >= 1.0:
+            active = near.copy()
             thresh = float("nan")
         else:
-            q = 100.0 * (1.0 - r)
-            thresh = float(np.percentile(grad_mag, q))
-            active_mask = grad_mag >= thresh
-            if not np.any(active_mask):
-                flat_idx = int(np.argmax(grad_mag))
-                active_mask = np.zeros_like(w, dtype=bool)
-                active_mask.ravel()[flat_idx] = True
+            near_grads = grad_mag[near]
+            thresh = float(np.percentile(near_grads, 100.0 * (1.0 - r)))
+            active = near & (grad_mag >= thresh)
+            if not active.any() and near.any():
+                masked = np.where(near, grad_mag, -np.inf)
+                best = int(np.argmax(masked))
+                active = np.zeros(n, dtype=bool)
+                active[best] = True
 
-        n_active = int(active_mask.sum())
-        n_total = int(w.size)
-        w_min = float(w.min())
-        w_max = float(w.max())
-        g_max = float(grad_mag.max())
+        n_active = int(active.sum())
+        n_near = int(near.sum())
 
         levels_data.append({
             "level": int(level),
-            "res": (int(nx), int(ny), int(nz)),
-            "g": (gx, gy, gz),
-            "w": w,
-            "active_mask": active_mask,
-            "bbox": (cur_bmin.copy(), cur_bmax.copy()),
+            "cells": cur_cells.copy(),
+            "cell_step_abs": int(cur_step),
+            "cell_side_world": cell_side.copy(),
+            "corners_w": cur_corners.copy(),
+            "grad_mag": grad_mag.copy(),
+            "grad_vec": grad_vec.copy(),
+            "w_mean": w_mean.copy(),
+            "active": active.copy(),
             "n_active": n_active,
-            "n_total": n_total,
-            "w_min": w_min,
-            "w_max": w_max,
-            "refine_ratio": float(r),
-            "grad_max": float(g_max),
+            "n_total": int(n),
+            "n_near": n_near,
+            "thresh": float(thresh),
+            "bbox": (bmin.copy(), bmax.copy()),
         })
 
         if verbose:
-            bbox_side = float(np.linalg.norm(cur_bmax - cur_bmin))
-            pct = 100.0 * n_active / max(n_total, 1)
-            print(f"  [AMR] L{level}: res={nx}x{ny}x{nz}, "
-                  f"refine_ratio={r:.3f}, |∇w|max={g_max:.4f}, "
-                  f"thresh={thresh:.4f}, "
-                  f"active {n_active}/{n_total} ({pct:.1f}%), "
-                  f"bbox side={bbox_side:.6f}, "
-                  f"w∈[{w_min:.4f}, {w_max:.4f}]", flush=True)
+            print(f"  [AMR] L{level}: cells={n}, near={n_near}, "
+                  f"active={n_active} "
+                  f"({100.0 * n_active / max(n, 1):.1f}%), "
+                  f"cell_side={side_scalar:.6f}, thresh={thresh:.4f}",
+                  flush=True)
 
         if level >= int(max_level):
             break
         if n_active == 0:
             if verbose:
-                print(f"  [AMR] L{level}: no active voxels, "
-                      f"stopping refinement", flush=True)
+                print(f"  [AMR] L{level}: no active cells, stopping.",
+                      flush=True)
             break
 
-        # 下一层 bbox 收拢到当前层的活跃体素
-        ai, aj, ak = np.where(active_mask)
-        new_bmin = np.array([
-            gx[ai.min()], gy[aj.min()], gz[ak.min()]
-        ], dtype=np.float64)
-        new_bmax = np.array([
-            gx[ai.max()], gy[aj.max()], gz[ak.max()]
-        ], dtype=np.float64)
+        # ---------------- 对活跃体素细分 ----------------
+        active_cells = cur_cells[active]
+        next_step = int(cur_step) // 2
 
-        # 保证非退化：每轴至少保持 L0 体素的一半跨度
-        l0_span = (bmax0 - bmin0) / float(max(nx - 1, 1))
-        floor = 0.5 * l0_span
-        for d in range(3):
-            span_d = float(new_bmax[d] - new_bmin[d])
-            if span_d < floor[d]:
-                c = 0.5 * float(new_bmin[d] + new_bmax[d])
-                new_bmin[d] = c - 0.5 * floor[d]
-                new_bmax[d] = c + 0.5 * floor[d]
+        new_cells = []
+        new_corner_ids = []
+        to_sample = set()
 
-        cur_bmin = new_bmin
-        cur_bmax = new_bmax
+        for ci, cj, ck in active_cells:
+            bx = int(ci) * int(cur_step)
+            by = int(cj) * int(cur_step)
+            bz = int(ck) * int(cur_step)
+            for di in (0, 1):
+                for dj in (0, 1):
+                    for dk in (0, 1):
+                        new_cells.append((2 * int(ci) + di,
+                                          2 * int(cj) + dj,
+                                          2 * int(ck) + dk))
+                        corner_ids = []
+                        for mm in (0, 1):
+                            for nn in (0, 1):
+                                for pp in (0, 1):
+                                    ix = bx + (di + mm) * next_step
+                                    iy = by + (dj + nn) * next_step
+                                    iz = bz + (dk + pp) * next_step
+                                    corner_ids.append((ix, iy, iz))
+                                    if (ix, iy, iz) not in w_cache:
+                                        to_sample.add((ix, iy, iz))
+                        new_corner_ids.append(corner_ids)
 
-        # 分辨率翻倍：16 → 32 → 64 → 128
-        res = len(gx) * 2
+        _ensure_sampled(list(to_sample))
+
+        cur_cells = np.array(new_cells, dtype=np.int64)
+        cur_corners = np.array(
+            [[w_cache[ci] for ci in cc] for cc in new_corner_ids],
+            dtype=np.float64,
+        )
+        cur_step = int(next_step)
 
     return {
         "levels": levels_data,
-        "bbox": (bmin0, bmax0),
-        "loop_centroid": loop_centroid,
+        "bbox": (bmin, bmax),
+        "dx_fine": dx,
     }
 
 
-def _adaptive_levels_to_point_cloud(levels_data, base_stride=1, alpha=180):
+def _amr_cells_to_cube_mesh(levels_data, mode="active", stride=1, alpha=180):
     """
-    把各层采样点按层颜色合成一个 PointCloud。
+    将 AMR 立方体渲染为网格。
 
-    每层的实际降采样步长为 ``base_stride * 2**level``，这样各层点数
-    大致相同，而 bbox 逐层收拢，视觉上呈现"嵌套加密"。
+    mode = "active": 只显示每层被选为活跃（将被细分）的立方体。
+    mode = "leaves": 只显示不再细分的叶子立方体（低层未活跃 + 最高层全部）。
+    stride > 1: 对显示的立方体按步长降采样。
+
+    颜色按层：L0 蓝 / L1 绿 / L2 黄 / L3 红。
     """
-    pts_all = []
-    cols_all = []
+    base_cube = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    base_cube.apply_translation((0.5, 0.5, 0.5))
+    bv = np.asarray(base_cube.vertices, dtype=np.float64)
+    bf = np.asarray(base_cube.faces, dtype=np.int64)
+    n_v = len(bv)
+    n_f = len(bf)
+
+    max_level = max(ld["level"] for ld in levels_data)
+
+    all_v, all_f, all_c = [], [], []
+    v_offset = 0
 
     for ld in levels_data:
-        level = int(ld["level"])
-        s = max(1, int(base_stride) * (2 ** level))
-        gx, gy, gz = ld["g"]
-        gx_s = gx[::s]
-        gy_s = gy[::s]
-        gz_s = gz[::s]
+        level = ld["level"]
+        cells = ld["cells"]
+        active = ld["active"]
 
-        GX, GY, GZ = np.meshgrid(gx_s, gy_s, gz_s, indexing="ij")
-        pts = np.stack([GX.ravel(), GY.ravel(), GZ.ravel()], axis=1)
-        if pts.shape[0] == 0:
+        if mode == "active":
+            keep = active
+        elif mode == "leaves":
+            if level == max_level:
+                keep = np.ones(len(cells), dtype=bool)
+            else:
+                keep = ~active
+        else:
+            keep = np.ones(len(cells), dtype=bool)
+
+        if not keep.any():
             continue
 
-        color = _LEVEL_PALETTE[level % len(_LEVEL_PALETTE)]
-        cols = np.tile(color, (pts.shape[0], 1)).astype(np.uint8)
+        kept = cells[keep]
+        if stride > 1:
+            kept = kept[::stride]
+        if len(kept) == 0:
+            continue
 
-        pts_all.append(pts)
-        cols_all.append(cols)
+        bmin = ld["bbox"][0]
+        side = ld["cell_side_world"]
 
-    if not pts_all:
+        color = _LEVEL_PALETTE[level % len(_LEVEL_PALETTE)].copy()
+        color[3] = int(np.clip(alpha, 0, 255))
+
+        for ci, cj, ck in kept:
+            origin = bmin + np.array([ci, cj, ck], dtype=np.float64) * side
+            verts = origin[None, :] + bv * side[None, :]
+            all_v.append(verts)
+            all_f.append(bf + v_offset)
+            all_c.append(np.tile(color, (n_f, 1)))
+            v_offset += n_v
+
+    if not all_v:
         return None
 
-    points = np.vstack(pts_all)
-    colors = np.vstack(cols_all)
-    colors[:, 3] = int(np.clip(alpha, 0, 255))
-
-    return trimesh.PointCloud(points, colors)
-
-
-def _adaptive_levels_to_arrows(levels_data, base_stride=2, length_scale=1.0,
-                               alpha=220, min_mag_frac=0.001,
-                               mag_ref_percentile=90.0,
-                               min_len_frac=0.2,
-                               thin_r_frac=0.02):
-    """
-    逐层计算 GWN 梯度并生成箭头，按层颜色着色（L0..L3 = 蓝/绿/黄/红）。
-
-    每层实际降采样步长为 ``base_stride * 2**level``，从而在 128³ 的 L3
-    上也能控制箭头数量在合理范围。
-    """
-    base_arrow = _make_arrow_primitive(
-        shaft_radius=1.0,
-        shaft_length=0.7,
-        head_radius=1.8,
-        head_length=0.3,
-        sections=6,
+    mesh = trimesh.Trimesh(
+        vertices=np.vstack(all_v),
+        faces=np.vstack(all_f),
+        process=False,
     )
-    base_verts = np.asarray(base_arrow.vertices, dtype=np.float64)
-    base_faces = np.asarray(base_arrow.faces, dtype=np.int64)
-    n_v = len(base_verts)
-    n_f = len(base_faces)
+    mesh.visual.face_colors = np.vstack(all_c).astype(np.uint8)
+    return mesh
+
+
+def _amr_cells_to_point_cloud(levels_data, alpha=180):
+    """把 AMR 单元中心渲染为点云，按层着色。"""
+    pts_all, cols_all = [], []
+    for ld in levels_data:
+        cells = ld["cells"]
+        if len(cells) == 0:
+            continue
+        side = ld["cell_side_world"]
+        centers = ld["bbox"][0][None, :] + (cells + 0.5) * side[None, :]
+        color = _LEVEL_PALETTE[ld["level"] % len(_LEVEL_PALETTE)]
+        cols = np.tile(color, (len(centers), 1)).astype(np.uint8)
+        cols[:, 3] = int(np.clip(alpha, 0, 255))
+        pts_all.append(centers)
+        cols_all.append(cols)
+    if not pts_all:
+        return None
+    return trimesh.PointCloud(np.vstack(pts_all), np.vstack(cols_all))
+
+
+def _amr_cells_to_arrows(levels_data, stride=2, alpha=220,
+                         length_scale=1.0, mag_ref_percentile=90.0,
+                         min_len_frac=0.2, thin_r_frac=0.02,
+                         min_mag_frac=0.001):
+    """在 AMR 单元中心生成梯度箭头（每层一个颜色）。"""
+    base_arrow = _make_arrow_primitive(
+        shaft_radius=1.0, shaft_length=0.7,
+        head_radius=1.8, head_length=0.3, sections=6,
+    )
+    bv = np.asarray(base_arrow.vertices, dtype=np.float64)
+    bf = np.asarray(base_arrow.faces, dtype=np.int64)
+    n_v = len(bv)
+    n_f = len(bf)
     z_axis = np.array([0.0, 0.0, 1.0])
 
     meshes = []
-    total_arrows = 0
-    per_level = []
+    total = 0
 
     for ld in levels_data:
-        level = int(ld["level"])
-        s = max(1, int(base_stride) * (2 ** level))
+        cells = ld["cells"]
+        if len(cells) == 0:
+            continue
+        side = ld["cell_side_world"]
+        bmin = ld["bbox"][0]
 
-        gx, gy, gz = ld["g"]
-        w = ld["w"]
-
-        dx = float(gx[1] - gx[0]) if len(gx) > 1 else 1.0
-        dy = float(gy[1] - gy[0]) if len(gy) > 1 else 1.0
-        dz = float(gz[1] - gz[0]) if len(gz) > 1 else 1.0
-
-        gw_x, gw_y, gw_z = np.gradient(w, dx, dy, dz)
-
-        gx_s = gx[::s]
-        gy_s = gy[::s]
-        gz_s = gz[::s]
-        gwx_s = gw_x[::s, ::s, ::s]
-        gwy_s = gw_y[::s, ::s, ::s]
-        gwz_s = gw_z[::s, ::s, ::s]
-
-        if gx_s.size == 0 or gy_s.size == 0 or gz_s.size == 0:
+        if stride > 1:
+            idx = np.arange(0, len(cells), stride)
+        else:
+            idx = np.arange(len(cells))
+        if len(idx) == 0:
             continue
 
-        GX, GY, GZ = np.meshgrid(gx_s, gy_s, gz_s, indexing="ij")
-        origins = np.stack([GX.ravel(), GY.ravel(), GZ.ravel()], axis=1)
-        gvec = np.stack([gwx_s.ravel(), gwy_s.ravel(), gwz_s.ravel()], axis=1)
+        gv = ld["grad_vec"][idx]
+        gm = ld["grad_mag"][idx]
+        cc = cells[idx]
 
-        mags = np.linalg.norm(gvec, axis=1)
-        max_mag = float(mags.max()) if len(mags) else 0.0
+        max_mag = float(gm.max()) if len(gm) else 0.0
         if max_mag < 1e-15:
-            per_level.append({"level": level, "n_arrows": 0,
-                              "reason": "zero_gradient"})
             continue
-
-        keep = mags > min_mag_frac * max_mag
+        keep = gm > min_mag_frac * max_mag
         if not keep.any():
-            per_level.append({"level": level, "n_arrows": 0,
-                              "reason": "all_below_threshold"})
             continue
+        gv, gm, cc = gv[keep], gm[keep], cc[keep]
+        dirs = gv / gm[:, None]
 
-        origins = origins[keep]
-        gvec = gvec[keep]
-        mags = mags[keep]
-        dirs = gvec / mags[:, None]
+        ref = float(np.percentile(gm, mag_ref_percentile))
+        if ref < 1e-15:
+            ref = max_mag
+        t = np.maximum(np.clip(gm / ref, 0.0, 1.0), min_len_frac)
 
-        mag_ref = float(np.percentile(mags, mag_ref_percentile))
-        if mag_ref < 1e-15:
-            mag_ref = max_mag
-        t = np.clip(mags / mag_ref, 0.0, 1.0)
-        t = np.maximum(t, min_len_frac)
-
-        sample_spacing = float(np.mean([dx, dy, dz])) * s
+        sample_spacing = float(np.mean(side))
         base_max_len = 0.9 * sample_spacing * float(length_scale)
-        arrow_lengths = base_max_len * t
+        lengths = base_max_len * t
         r_world = max(thin_r_frac * base_max_len, 1e-12)
 
-        n_arrows = len(origins)
-        all_verts = np.empty((n_arrows * n_v, 3), dtype=np.float64)
-        all_faces = np.empty((n_arrows * n_f, 3), dtype=np.int64)
-        all_colors = np.empty((n_arrows * n_f, 4), dtype=np.uint8)
+        origins = bmin[None, :] + (cc + 0.5) * side[None, :]
 
-        color = _LEVEL_PALETTE[level % len(_LEVEL_PALETTE)]
-        a_alpha = int(np.clip(alpha, 0, 255))
+        n_arrows = len(origins)
+        all_v = np.empty((n_arrows * n_v, 3), dtype=np.float64)
+        all_f = np.empty((n_arrows * n_f, 3), dtype=np.int64)
+        color = _LEVEL_PALETTE[ld["level"] % len(_LEVEL_PALETTE)].copy()
+        color[3] = int(np.clip(alpha, 0, 255))
+        all_c = np.empty((n_arrows * n_f, 4), dtype=np.uint8)
 
         for i in range(n_arrows):
             d = dirs[i]
             c = float(np.dot(z_axis, d))
             if c > 1.0 - 1e-10:
-                R = np.eye(3)
+                Rm = np.eye(3)
             elif c < -1.0 + 1e-10:
-                R = np.diag([1.0, -1.0, -1.0])
+                Rm = np.diag([1.0, -1.0, -1.0])
             else:
                 v = np.cross(z_axis, d)
-                s_norm = float(np.linalg.norm(v))
+                sn = float(np.linalg.norm(v))
                 vx = np.array([
                     [0.0, -v[2], v[1]],
                     [v[2], 0.0, -v[0]],
                     [-v[1], v[0], 0.0],
                 ])
-                R = np.eye(3) + vx + (vx @ vx) * ((1.0 - c) / (s_norm * s_norm))
+                Rm = np.eye(3) + vx + (vx @ vx) * ((1.0 - c) / (sn * sn))
 
-            scale = np.array([r_world, r_world, float(arrow_lengths[i])])
-            verts_i = base_verts * scale
-            verts_world = verts_i @ R.T + origins[i]
+            scale = np.array([r_world, r_world, float(lengths[i])])
+            vw = (bv * scale) @ Rm.T + origins[i]
 
             v0 = i * n_v
-            all_verts[v0:v0 + n_v] = verts_world
-
+            all_v[v0:v0 + n_v] = vw
             f0 = i * n_f
-            all_faces[f0:f0 + n_f] = base_faces + v0
-            all_colors[f0:f0 + n_f] = color
+            all_f[f0:f0 + n_f] = bf + v0
+            all_c[f0:f0 + n_f] = color
 
-        all_colors[:, 3] = a_alpha
-
-        m = trimesh.Trimesh(
-            vertices=all_verts, faces=all_faces, process=False,
-        )
-        m.visual.face_colors = all_colors
-
+        m = trimesh.Trimesh(vertices=all_v, faces=all_f, process=False)
+        m.visual.face_colors = all_c
         meshes.append(m)
-        total_arrows += int(n_arrows)
-        per_level.append({
-            "level": level,
-            "n_arrows": int(n_arrows),
-            "mag_max": max_mag,
-            "mag_ref": mag_ref,
-            "base_max_len": base_max_len,
-            "shaft_radius_world": r_world,
-            "stride": s,
-        })
+        total += n_arrows
 
     if not meshes:
-        return None, {"n_arrows": 0, "per_level": per_level}
-
-    if len(meshes) == 1:
-        arrow_mesh = meshes[0]
-    else:
-        arrow_mesh = trimesh.util.concatenate(meshes)
-
-    return arrow_mesh, {"n_arrows": int(total_arrows), "per_level": per_level}
+        return None, {"n_arrows": 0}
+    arrow_mesh = meshes[0] if len(meshes) == 1 else trimesh.util.concatenate(meshes)
+    return arrow_mesh, {"n_arrows": total}
 
 
 def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
                            base_res=16, max_level=3, refine_ratio=0.1,
-                           pad_ratio=0.2, verbose=True,
-                           gwn_mesh=None, field_stride=1,
+                           pad_ratio=0.2, distance_factor=20.0,
+                           verbose=True,
+                           gwn_mesh=None,
                            arrow_stride=2, arrow_scale=1.0,
-                           arrow_min_mag_frac=0.001):
-    """
-    自适应多分辨率（AMR）GWN 诊断的顶层调度。
-
-    1. 先做 _ensure_consistent_winding（GWN 的数学前提）；
-    2. loop_vertices 始终从原始 `mesh` 索引解释（fix_winding 只改面索引
-       顺序，不动顶点坐标，所以 loop 坐标依然有效）；
-    3. 分层计算场，导出按层颜色的点云与箭头。
-
-    返回 dict:
-      {"point_cloud": PointCloud|None,
-       "arrows": Trimesh|None,
-       "stats": {...},
-       "slice_paths": [...]}   # AMR 路径暂不产 slice，保持兼容键
-    """
+                           arrow_min_mag_frac=0.001,
+                           cube_mode="active", cube_stride=1):
     loop_vertices = [int(v) for v in loop_vertices]
     n = len(loop_vertices)
     if n < 3:
-        return {
-            "point_cloud": None,
-            "arrows": None,
-            "stats": {"error": "loop_too_short", "loop_vertex_count": int(n)},
-            "slice_paths": [],
-        }
+        return {"point_cloud": None, "arrows": None, "cubes": None,
+                "stats": {"error": "loop_too_short"}, "slice_paths": []}
 
     loop_pts = np.asarray(mesh.vertices[loop_vertices], dtype=np.float64)
-
     source_mesh = gwn_mesh if gwn_mesh is not None else mesh
     if verbose:
         tag = "组件网格" if gwn_mesh is not None else "全网格"
@@ -1635,75 +1680,53 @@ def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
     )
 
     try:
-        field_data = _compute_adaptive_gwn_field(
+        field_data = _compute_amr_gwn_field_octree(
             source_mesh, loop_pts,
             base_res=int(base_res),
             max_level=int(max_level),
             refine_ratio=float(refine_ratio),
             pad_ratio=float(pad_ratio),
+            distance_factor=(
+                float(distance_factor) if distance_factor is not None else None
+            ),
             verbose=verbose,
         )
     except Exception as e:
         if verbose:
             print(f"  [GWN-AMR] 场计算失败: {e}", flush=True)
-        return {
-            "point_cloud": None,
-            "arrows": None,
-            "stats": {"error": str(e)},
-            "slice_paths": [],
-        }
+        return {"point_cloud": None, "arrows": None, "cubes": None,
+                "stats": {"error": str(e)}, "slice_paths": []}
 
     levels_data = field_data["levels"]
 
-    if verbose:
-        print(f"  [GWN-AMR] 层数: {len(levels_data)}", flush=True)
-        for ld in levels_data:
-            print(f"    L{ld['level']}: res={ld['res']}, "
-                  f"active={ld['n_active']}/{ld['n_total']}, "
-                  f"w∈[{ld['w_min']:.4f}, {ld['w_max']:.4f}]", flush=True)
-
-    point_cloud = None
+    pc = None
     try:
-        point_cloud = _adaptive_levels_to_point_cloud(
-            levels_data, base_stride=int(field_stride), alpha=180,
-        )
-        if verbose and point_cloud is not None:
-            print(f"  [GWN-AMR] 点云: {len(point_cloud.vertices)} 点 "
-                  f"(L0=蓝, L1=绿, L2=黄, L3=红)", flush=True)
+        pc = _amr_cells_to_point_cloud(levels_data, alpha=180)
     except Exception as e:
         if verbose:
             print(f"  [GWN-AMR] 点云构建失败: {e}", flush=True)
-        point_cloud = None
 
     arrows = None
-    arrow_stats = {"n_arrows": 0, "per_level": []}
+    arrow_stats = {"n_arrows": 0}
     try:
-        arrows, arrow_stats = _adaptive_levels_to_arrows(
+        arrows, arrow_stats = _amr_cells_to_arrows(
             levels_data,
-            base_stride=int(arrow_stride),
+            stride=int(arrow_stride),
             length_scale=float(arrow_scale),
-            alpha=220,
             min_mag_frac=float(arrow_min_mag_frac),
         )
-        if verbose:
-            if arrows is not None:
-                print(f"  [GWN-AMR] 箭头: {arrow_stats.get('n_arrows', 0)} 个 "
-                      f"(按层颜色)", flush=True)
-                for pl in arrow_stats.get("per_level", []):
-                    print(f"    L{pl.get('level')}: "
-                          f"stride={pl.get('stride')}, "
-                          f"arrows={pl.get('n_arrows')}"
-                          + (f", mag_max={pl.get('mag_max'):.4f}"
-                             if pl.get('mag_max') is not None else "")
-                          + (f", reason={pl.get('reason')}"
-                             if pl.get('reason') else ""),
-                          flush=True)
-            else:
-                print(f"  [GWN-AMR] 箭头: 未生成", flush=True)
     except Exception as e:
         if verbose:
             print(f"  [GWN-AMR] 箭头构建失败: {e}", flush=True)
-        arrows = None
+
+    cubes = None
+    try:
+        cubes = _amr_cells_to_cube_mesh(
+            levels_data, mode=cube_mode, stride=int(cube_stride), alpha=180,
+        )
+    except Exception as e:
+        if verbose:
+            print(f"  [GWN-AMR] 立方体构建失败: {e}", flush=True)
 
     stats = {
         "loop_vertex_count": int(n),
@@ -1711,28 +1734,23 @@ def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
         "levels": [
             {
                 "level": int(ld["level"]),
-                "res": [int(x) for x in ld["res"]],
-                "n_active": int(ld["n_active"]),
                 "n_total": int(ld["n_total"]),
+                "n_active": int(ld["n_active"]),
+                "n_near": int(ld["n_near"]),
                 "active_ratio": float(ld["n_active"] / max(ld["n_total"], 1)),
-                "refine_ratio": float(ld.get("refine_ratio", refine_ratio)),
-                "grad_max": float(ld.get("grad_max", float("nan"))),
-                "bbox_min": ld["bbox"][0].tolist(),
-                "bbox_max": ld["bbox"][1].tolist(),
-                "bbox_side": float(np.linalg.norm(ld["bbox"][1] - ld["bbox"][0])),
-                "w_min": float(ld["w_min"]),
-                "w_max": float(ld["w_max"]),
+                "cell_side": [float(x) for x in ld["cell_side_world"]],
+                "thresh": float(ld["thresh"]),
             }
             for ld in levels_data
         ],
         "winding_fixed": bool(winding_fixed),
         "n_arrows": int(arrow_stats.get("n_arrows", 0)),
-        "arrow_per_level": arrow_stats.get("per_level", []),
     }
 
     return {
-        "point_cloud": point_cloud,
+        "point_cloud": pc,
         "arrows": arrows,
+        "cubes": cubes,
         "stats": stats,
         "slice_paths": [],
     }
@@ -2364,9 +2382,11 @@ def visualize_boundary_component(mesh, args):
                         max_level=getattr(args, "gwn_adaptive_max_level", 3),
                         refine_ratio=getattr(args, "gwn_adaptive_refine_ratio", 0.1),
                         pad_ratio=getattr(args, "gwn_diagnose_pad_ratio", 0.2),
+                        distance_factor=getattr(
+                            args, "gwn_adaptive_distance_factor", 20.0
+                        ),
                         verbose=True,
                         gwn_mesh=gwn_mesh,
-                        field_stride=1,
                         arrow_stride=getattr(
                             args, "gwn_adaptive_arrow_stride", 2
                         ),
@@ -2374,19 +2394,30 @@ def visualize_boundary_component(mesh, args):
                         arrow_min_mag_frac=getattr(
                             args, "gwn_gradient_min_mag_frac", 0.001
                         ),
+                        cube_mode=getattr(
+                            args, "gwn_adaptive_cube_mode", "active"
+                        ),
+                        cube_stride=getattr(
+                            args, "gwn_adaptive_cube_stride", 1
+                        ),
                     )
+
+                    cubes = diag.get("cubes")
+                    if cubes is not None and len(cubes.faces) > 0:
+                        scene.add_geometry(cubes)
+                        print(f"  [GWN-AMR] 立方体已叠加: "
+                              f"{len(cubes.faces)} 面")
 
                     pc = diag.get("point_cloud")
                     if pc is not None and len(pc.vertices) > 0:
                         scene.add_geometry(pc)
-                        print(f"  [GWN-AMR] 分层点云已叠加: "
-                              f"{len(pc.vertices)} 点 "
-                              f"(L0=蓝, L1=绿, L2=黄, L3=红)")
+                        print(f"  [GWN-AMR] 点云已叠加: "
+                              f"{len(pc.vertices)} 点")
 
                     arr = diag.get("arrows")
                     if arr is not None and len(arr.faces) > 0:
                         scene.add_geometry(arr)
-                        print(f"  [GWN-AMR] 分层箭头已叠加: "
+                        print(f"  [GWN-AMR] 箭头已叠加: "
                               f"{len(arr.faces)} 面")
 
                     for sp in diag.get("slice_paths", []):
