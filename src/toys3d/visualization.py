@@ -1281,7 +1281,9 @@ def _points_in_polygon_2d(pts_2d, poly_2d):
 
 def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
                                    refine_ratio=0.1, pad_ratio=0.2,
-                                   distance_factor=20.0, verbose=True):
+                                   distance_factor=20.0,
+                                   cross_distance_factor=5.0,
+                                   verbose=True):
     """
     真正的 octree AMR GWN 采样：逐层只对活跃体素细分。
 
@@ -1291,6 +1293,13 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
     distance_factor : float or None
         空间锚定。只在距 loop 小于 distance_factor × loop 中位边长
         的范围内选活跃体素。设为 None 或 <=0 时禁用。
+
+    cross_distance_factor : float or None
+        `cross` 判据（等值面穿过）的 3D 球距离约束系数。
+        只保留距 loop 小于 cross_distance_factor × loop 中位边长的 cell。
+        这是为了排除沿网格表面延伸过远的"外壳"部分——否则补片会
+        连带 sock 边缘一起被提取，使 outer_ring / Hausdorff 远超 loop 尺度。
+        设为 None 或 <=0 时禁用（退化为方案 A 的原始行为）。
     """
     loop_pts = np.asarray(loop_pts, dtype=np.float64)
     vmin = loop_pts.min(axis=0)
@@ -1357,19 +1366,38 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
         for idx, wv in zip(need, ws):
             w_cache[idx] = float(wv)
 
-    # 空间锚定
-    loop_tree = None
-    R_max = None
+    # ---- loop 顶点 KDTree 与两种"距离半径" ----
+    #
+    # R_max      : grad_active 的空间锚定半径（"结构跟随"用）。
+    # R_cross    : cross 判据（等值面穿过）的 3D 球距离约束半径
+    #              （"只保留 cap，不连带 shell"用）。
+    #
+    # 两者共用同一棵树；两者的系数都可关闭（<=0）。
+    from scipy.spatial import cKDTree
+    _loop_edges = np.linalg.norm(
+        loop_pts - np.roll(loop_pts, -1, axis=0), axis=1
+    )
+    loop_median_edge = float(np.median(_loop_edges))
+    loop_tree = cKDTree(loop_pts)
+
     if distance_factor is not None and float(distance_factor) > 0:
-        from scipy.spatial import cKDTree
-        el = np.linalg.norm(loop_pts - np.roll(loop_pts, -1, axis=0), axis=1)
-        med_edge = float(np.median(el))
-        R_max = float(distance_factor) * max(med_edge, 1e-9)
-        loop_tree = cKDTree(loop_pts)
-        if verbose:
-            print(f"  [AMR] loop_median_edge={med_edge:.6f}, "
-                  f"distance_factor={distance_factor}, R_max={R_max:.6f}",
-                  flush=True)
+        R_max = float(distance_factor) * max(loop_median_edge, 1e-9)
+    else:
+        R_max = None
+
+    if cross_distance_factor is not None and float(cross_distance_factor) > 0:
+        R_cross = float(cross_distance_factor) * max(loop_median_edge, 1e-9)
+    else:
+        R_cross = None
+
+    if verbose:
+        R_max_str = f"{R_max:.6f}" if R_max is not None else "inf"
+        R_cross_str = f"{R_cross:.6f}" if R_cross is not None else "inf"
+        print(f"  [AMR] loop_median_edge={loop_median_edge:.6f}, "
+              f"distance_factor={distance_factor}, R_max={R_max_str}, "
+              f"cross_distance_factor={cross_distance_factor}, "
+              f"R_cross={R_cross_str}",
+              flush=True)
 
     levels_data = []
 
@@ -1429,12 +1457,14 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
         grad_mag = np.linalg.norm(grad_vec, axis=1)
         w_mean = cur_corners.mean(axis=1)
 
-        # cell 中心的世界坐标（无条件计算，供空间锚定与 2D 投影约束共用）
+        # cell 中心的世界坐标（无条件计算，供空间锚定与距离约束共用）
         centers_world = bmin[None, :] + (cur_cells + 0.5) * cell_side[None, :]
 
-        # 空间锚定
-        if loop_tree is not None:
-            d_loop, _ = loop_tree.query(centers_world)
+        # 到 loop 的距离（同时供 near 与 cross 的距离约束使用）
+        d_loop, _ = loop_tree.query(centers_world)
+
+        # grad_active 的空间锚定
+        if R_max is not None:
             near = d_loop < R_max
         else:
             near = np.ones(n, dtype=bool)
@@ -1474,15 +1504,20 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
                 if j is not None:
                     forced[j] = True
 
-        # 等值面穿过判据：8 角点跨过 c* 的 cell 一律纳入。
-        # 撤销此前的"2D 投影约束"——它会切断 loop 附近各 cell 之间的
-        # 物理连接，把本该连通的一片等值面切成数十至数百块碎片
-        # （Stage 4.2 中 n_components 从 1 升到数十以上）。碎片化将由
-        # 独立的拓扑后处理（fill_holes）处理，而不是在 AMR 阶段硬切。
+        # 等值面穿过判据：8 角点跨过 c* 的 cell 一律纳入，
+        # 但再叠加一个"3D 球距离"约束——只保留距 loop 小于 R_cross
+        # 的 cell。这排除了沿网格表面走远（距 loop 达 >6×median_edge）
+        # 的"外壳"部分，同时不会切断 loop 附近的空间连接（与原先
+        # 被否掉的"2D 投影约束"不同——那是平面切，会切断连续性）。
         w_min_c = cur_corners.min(axis=1)
         w_max_c = cur_corners.max(axis=1)
         cross_raw = (w_min_c < c_star_auto) & (c_star_auto < w_max_c)
-        cross = cross_raw
+
+        if R_cross is not None:
+            cross_near_mask = cross_raw & (d_loop < R_cross)
+        else:
+            cross_near_mask = cross_raw
+        cross = cross_near_mask
 
         # 2D 投影量仍计算，仅作诊断打印（不影响 cross 判定）。
         rel_cur = centers_world - loop_centroid[None, :]
@@ -1495,6 +1530,8 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
 
         n_active_from_grad = int(active.sum())
         n_forced = int(forced.sum())
+        n_cross_raw = int(cross_raw.sum())
+        n_cross_near = int(cross_near_mask.sum())
         n_cross_only = int((cross & ~active & ~forced).sum())
         n_cross_inside = int((cross_raw & inside_2d).sum())
         active = active | forced | cross
@@ -1521,7 +1558,9 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
         if verbose:
             print(f"  [AMR] L{level}: cells={n}, near={n_near}, "
                   f"grad_active={n_active_from_grad}, "
-                  f"cross={n_cross_only}, "
+                  f"cross_raw={n_cross_raw}, "
+                  f"cross_near={n_cross_near}, "
+                  f"cross_added={n_cross_only}, "
                   f"cross_inside={n_cross_inside}, "
                   f"forced_loop={n_forced}, "
                   f"active={n_active} "
@@ -2283,6 +2322,7 @@ def _print_gwn_stage4cd(mc_stats, topo_stats, verbose=True):
 def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
                            base_res=16, max_level=3, refine_ratio=0.1,
                            pad_ratio=0.2, distance_factor=20.0,
+                           cross_distance_factor=5.0,
                            verbose=True,
                            gwn_mesh=None,
                            arrow_stride=2, arrow_scale=1.0,
@@ -2318,6 +2358,10 @@ def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
             pad_ratio=float(pad_ratio),
             distance_factor=(
                 float(distance_factor) if distance_factor is not None else None
+            ),
+            cross_distance_factor=(
+                float(cross_distance_factor)
+                if cross_distance_factor is not None else None
             ),
             verbose=verbose,
         )
@@ -3076,6 +3120,9 @@ def visualize_boundary_component(mesh, args):
                         pad_ratio=getattr(args, "gwn_diagnose_pad_ratio", 0.2),
                         distance_factor=getattr(
                             args, "gwn_adaptive_distance_factor", 20.0
+                        ),
+                        cross_distance_factor=getattr(
+                            args, "gwn_adaptive_cross_factor", 5.0
                         ),
                         verbose=True,
                         gwn_mesh=gwn_mesh,
