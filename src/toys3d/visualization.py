@@ -1248,6 +1248,37 @@ _LEVEL_PALETTE = np.array([
 ], dtype=np.uint8)
 
 
+def _points_in_polygon_2d(pts_2d, poly_2d):
+    """
+    向量化的二维点在多边形内判定（ray-casting）。
+
+    pts_2d : (N, 2) ndarray
+    poly_2d : (M, 2) ndarray —— 顺序对应一圈闭合的顶点
+
+    返回 (N,) bool ndarray
+    """
+    pts_2d = np.asarray(pts_2d, dtype=np.float64)
+    poly_2d = np.asarray(poly_2d, dtype=np.float64)
+    if pts_2d.ndim != 2 or pts_2d.shape[1] != 2:
+        raise ValueError("pts_2d must be (N, 2)")
+    if poly_2d.ndim != 2 or poly_2d.shape[1] != 2 or len(poly_2d) < 3:
+        return np.zeros(len(pts_2d), dtype=bool)
+
+    x = pts_2d[:, 0]
+    y = pts_2d[:, 1]
+    inside = np.zeros(len(pts_2d), dtype=bool)
+    n = len(poly_2d)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly_2d[i]
+        xj, yj = poly_2d[j]
+        cond = (yi > y) != (yj > y)
+        x_int = (xj - xi) * (y - yi) / ((yj - yi) + 1e-30) + xi
+        inside ^= cond & (x < x_int)
+        j = i
+    return inside
+
+
 def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
                                    refine_ratio=0.1, pad_ratio=0.2,
                                    distance_factor=20.0, verbose=True):
@@ -1282,6 +1313,33 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
         (loop_pts - bmin[None, :]) / dx[None, :]
     ).astype(np.int64)
     loop_idx_fine = np.clip(loop_idx_fine, 0, R_cells - 1)
+
+    # loop 最佳拟合平面：质心 + 2D 基 (u, v) + 平面法向 n。
+    # 用于"方案 A + 2D 投影约束"：只保留投影落在 loop 内部的 cross cell，
+    # 排除 loop 之外、与网格面平行的过渡带 cell（它们会在补片上
+    # 产生大量伪小洞，见 Stage 4.2 中 chi=-46 的根因）。
+    loop_centroid = loop_pts.mean(axis=0)
+    _rel_loop = loop_pts - loop_centroid[None, :]
+    try:
+        _, _, vh_loop = np.linalg.svd(_rel_loop, full_matrices=False)
+        loop_u = vh_loop[0].copy()
+        loop_v = vh_loop[1].copy()
+    except Exception:
+        loop_u = np.array([1.0, 0.0, 0.0])
+        loop_v = np.array([0.0, 1.0, 0.0])
+    loop_n = np.cross(loop_u, loop_v)
+    _loop_n_norm = float(np.linalg.norm(loop_n))
+    if _loop_n_norm > 1e-12:
+        loop_n = loop_n / _loop_n_norm
+
+    loop_2d = np.column_stack([
+        _rel_loop @ loop_u,
+        _rel_loop @ loop_v,
+    ])
+    _loop_bbox_extent = float(np.max(
+        loop_pts.max(axis=0) - loop_pts.min(axis=0)
+    ))
+    n_plane_tol = 0.5 * max(_loop_bbox_extent, 1e-12)
 
     # 稀疏 w 缓存
     w_cache = {}
@@ -1371,9 +1429,11 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
         grad_mag = np.linalg.norm(grad_vec, axis=1)
         w_mean = cur_corners.mean(axis=1)
 
+        # cell 中心的世界坐标（无条件计算，供空间锚定与 2D 投影约束共用）
+        centers_world = bmin[None, :] + (cur_cells + 0.5) * cell_side[None, :]
+
         # 空间锚定
         if loop_tree is not None:
-            centers_world = bmin[None, :] + (cur_cells + 0.5) * cell_side[None, :]
             d_loop, _ = loop_tree.query(centers_world)
             near = d_loop < R_max
         else:
@@ -1414,18 +1474,30 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
                 if j is not None:
                     forced[j] = True
 
-        # —— 方案 A: 等值面穿过判据 ——
-        # 用 cell 的 8 个角点值判断等值面 w = c* 是否穿过此 cell。
-        # 穿过等值面的 cell 集形成一个面连通的薄壳，弥补纯 |∇w| 排序式
-        # 判据在细尺度下产生的散斑；这直接修复 Stage 4.2 中
-        # patch_multi_component 的根因。
+        # —— 方案 A: 等值面穿过判据 + 2D 投影约束 ——
+        # cross_raw: 8 角点跨过 c*（等值面穿过此 cell）。
+        # 但 loop 之外、与网格面平行的过渡带 cell 也满足 cross_raw，
+        # 它们会在补片上产生大量伪小洞（Stage 4.2 中 chi=-46 的根因）。
+        # 加 2D 投影约束：只保留投影落在 loop 内部的 cross cell。
         w_min_c = cur_corners.min(axis=1)
         w_max_c = cur_corners.max(axis=1)
-        cross = (w_min_c < c_star_auto) & (c_star_auto < w_max_c)
+        cross_raw = (w_min_c < c_star_auto) & (c_star_auto < w_max_c)
+
+        rel_cur = centers_world - loop_centroid[None, :]
+        u_coord = rel_cur @ loop_u
+        v_coord = rel_cur @ loop_v
+        n_coord = rel_cur @ loop_n
+
+        inside_2d = _points_in_polygon_2d(
+            np.column_stack([u_coord, v_coord]), loop_2d
+        )
+        near_plane = np.abs(n_coord) < n_plane_tol
+        cross = cross_raw & (inside_2d | ~near_plane)
 
         n_active_from_grad = int(active.sum())
         n_forced = int(forced.sum())
         n_cross_only = int((cross & ~active & ~forced).sum())
+        n_cross_inside = int((cross_raw & inside_2d).sum())
         active = active | forced | cross
         n_active = int(active.sum())
         n_near = int(near.sum())
@@ -1451,6 +1523,7 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
             print(f"  [AMR] L{level}: cells={n}, near={n_near}, "
                   f"grad_active={n_active_from_grad}, "
                   f"cross={n_cross_only}, "
+                  f"cross_inside={n_cross_inside}, "
                   f"forced_loop={n_forced}, "
                   f"active={n_active} "
                   f"({100.0 * n_active / max(n, 1):.1f}%), "
