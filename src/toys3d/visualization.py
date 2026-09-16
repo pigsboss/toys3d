@@ -1324,6 +1324,15 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
                 corner_idx.append((i * K, j * K, k * K))
     _ensure_sampled(corner_idx)
 
+    # 计算全局等值面水平 c* = median(w(loop_pts))。
+    # 方案 A 的核心：用几何式的"等值面穿过"判据辅助纯排序式判据，
+    # 保证等值面穿过的 cell 始终被细化，形成面连通的薄壳。
+    w_loop_direct = compute_gwn_on_grid(mesh, loop_pts, progress=False)
+    c_star_auto = float(np.median(w_loop_direct))
+    if verbose:
+        print(f"  [AMR] c_star (median w@loop) = {c_star_auto:+.6f}",
+              flush=True)
+
     cells_list = []
     corners_list = []
     for i in range(base):
@@ -1405,9 +1414,19 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
                 if j is not None:
                     forced[j] = True
 
+        # —— 方案 A: 等值面穿过判据 ——
+        # 用 cell 的 8 个角点值判断等值面 w = c* 是否穿过此 cell。
+        # 穿过等值面的 cell 集形成一个面连通的薄壳，弥补纯 |∇w| 排序式
+        # 判据在细尺度下产生的散斑；这直接修复 Stage 4.2 中
+        # patch_multi_component 的根因。
+        w_min_c = cur_corners.min(axis=1)
+        w_max_c = cur_corners.max(axis=1)
+        cross = (w_min_c < c_star_auto) & (c_star_auto < w_max_c)
+
         n_active_from_grad = int(active.sum())
         n_forced = int(forced.sum())
-        active = active | forced
+        n_cross_only = int((cross & ~active & ~forced).sum())
+        active = active | forced | cross
         n_active = int(active.sum())
         n_near = int(near.sum())
 
@@ -1431,6 +1450,7 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
         if verbose:
             print(f"  [AMR] L{level}: cells={n}, near={n_near}, "
                   f"grad_active={n_active_from_grad}, "
+                  f"cross={n_cross_only}, "
                   f"forced_loop={n_forced}, "
                   f"active={n_active} "
                   f"({100.0 * n_active / max(n, 1):.1f}%), "
@@ -1489,6 +1509,7 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
         "bbox": (bmin, bmax),
         "dx_fine": dx,
         "n_w_evaluated": int(len(w_cache)),
+        "c_star": float(c_star_auto),
     }
 
 
@@ -1699,8 +1720,14 @@ def _gwn_stage4ab_analyze(source_mesh, loop_pts, field_data, verbose=True):
     n_loop = int(loop_pts.shape[0])
 
     # ---- 4a: c* ----
-    w_loop = compute_gwn_on_grid(source_mesh, loop_pts, progress=False)
-    c_star = float(np.median(w_loop))
+    # 优先复用 AMR 内部计算出的 c*（方案 A 后已包含在 field_data 中），
+    # 未提供时回退到独立计算。
+    if "c_star" in field_data:
+        c_star = float(field_data["c_star"])
+        w_loop = compute_gwn_on_grid(source_mesh, loop_pts, progress=False)
+    else:
+        w_loop = compute_gwn_on_grid(source_mesh, loop_pts, progress=False)
+        c_star = float(np.median(w_loop))
     c_star_std = float(np.std(w_loop))
     c_star_iqr = float(np.percentile(w_loop, 75) - np.percentile(w_loop, 25))
 
