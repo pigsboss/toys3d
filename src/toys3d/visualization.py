@@ -1275,6 +1275,14 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
     R_cells = base * K
     dx = bbox_size / R_cells           # (3,)
 
+    # 预计算 loop 顶点的绝对（最细网格）整数索引，用于逐层强制覆盖。
+    # 层级 ℓ 的 cell 索引 = (ix // cur_step, iy // cur_step, iz // cur_step)，
+    # 其中 cur_step = 2^(max_level - ℓ)。
+    loop_idx_fine = np.floor(
+        (loop_pts - bmin[None, :]) / dx[None, :]
+    ).astype(np.int64)
+    loop_idx_fine = np.clip(loop_idx_fine, 0, R_cells - 1)
+
     # 稀疏 w 缓存
     w_cache = {}
 
@@ -1380,6 +1388,26 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
                 active = np.zeros(n, dtype=bool)
                 active[best] = True
 
+        # —— Stage 4.1b: 强制覆盖 loop 顶点所在 cell ——
+        # 保证每个 loop 顶点上方都有 L_max cell，否则补片无法与 loop
+        # 连续对接。这是尺度无关的绝对约束，不依赖 |∇w| 排序。
+        forced = np.zeros(n, dtype=bool)
+        if loop_idx_fine.shape[0] > 0 and n > 0:
+            cell_index_map = {
+                (int(cc[0]), int(cc[1]), int(cc[2])): idx
+                for idx, cc in enumerate(cur_cells)
+            }
+            for ix, iy, iz in loop_idx_fine:
+                ckey = (int(ix) // int(cur_step),
+                        int(iy) // int(cur_step),
+                        int(iz) // int(cur_step))
+                j = cell_index_map.get(ckey)
+                if j is not None:
+                    forced[j] = True
+
+        n_active_from_grad = int(active.sum())
+        n_forced = int(forced.sum())
+        active = active | forced
         n_active = int(active.sum())
         n_near = int(near.sum())
 
@@ -1402,6 +1430,8 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
 
         if verbose:
             print(f"  [AMR] L{level}: cells={n}, near={n_near}, "
+                  f"grad_active={n_active_from_grad}, "
+                  f"forced_loop={n_forced}, "
                   f"active={n_active} "
                   f"({100.0 * n_active / max(n, 1):.1f}%), "
                   f"cell_side={side_scalar:.6f}, thresh={thresh:.4f}",
