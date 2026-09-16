@@ -1403,11 +1403,12 @@ def main():
         help="AMR 最大层序号（含 L0，默认 3，即共 4 层）。",
     )
     parser.add_argument(
-        "--gwn-adaptive-delta-w",
+        "--gwn-adaptive-refine-ratio",
         type=float,
         default=0.1,
-        help="AMR 活跃体素判定阈值：|w - 0.5| < delta_w（默认 0.1）。"
-             "若 L3 的 bbox 未明显收拢，可提高到 0.2。",
+        help="AMR 每层保留 |∇w| 前 refine_ratio 比例的体素作为下一层"
+             "采样域（默认 0.1）。这是尺度无关的量——梯度大的区域自动"
+             "被加密，与 w 的绝对标度无关。值越小聚焦越强、收拢越快。",
     )
     parser.add_argument(
         "--gwn-adaptive-arrow-stride",

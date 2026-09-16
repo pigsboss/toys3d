@@ -1233,7 +1233,7 @@ def _gwn_gradient_to_arrows(gx, gy, gz, w, stride=6, length_scale=1.0,
 #
 # 设计要点：
 #   * L0 在 loop bbox（外扩 pad_ratio）的均匀网格上采样 GWN；
-#   * 每层的"活跃体素"定义为 |w - 0.5| < delta_w；
+#   * 每层的"活跃体素"定义为 |∇w| 排名前 refine_ratio 比例的体素；
 #   * 下一层的 bbox = 当前层活跃体素的网格点包围盒，各轴分辨率×2；
 #   * 逐层收拢，只有贴近平面的壳层被反复加密。
 #
@@ -1249,9 +1249,9 @@ _LEVEL_PALETTE = np.array([
 
 
 def _compute_adaptive_gwn_field(mesh, loop_pts, base_res=16, max_level=3,
-                                delta_w=0.1, pad_ratio=0.2, verbose=True):
+                                refine_ratio=0.1, pad_ratio=0.2, verbose=True):
     """
-    分层自适应 GWN 采样：在 |w - 0.5| < delta_w 的活跃体素附近逐层加密。
+    分层自适应 GWN 采样：在 |∇w| 排名前 refine_ratio 比例的体素附近逐层加密。
 
     Parameters
     ----------
@@ -1264,8 +1264,9 @@ def _compute_adaptive_gwn_field(mesh, loop_pts, base_res=16, max_level=3,
     max_level : int
         最大层序号。base_res=16, max_level=3 时分辨率阶梯为
         16 → 32 → 64 → 128。
-    delta_w : float
-        活跃体素判定阈值：|w - 0.5| < delta_w。
+    refine_ratio : float in (0, 1]
+        每层保留 |∇w| 前 refine_ratio 比例的体素作为下一层的采样域。
+        尺度无关——只有梯度排序在起作用，不依赖 w 的绝对标度与绝对阈值。
     pad_ratio : float
         L0 bbox 相对 loop bbox 每侧外扩比例。
     verbose : bool
@@ -1310,11 +1311,31 @@ def _compute_adaptive_gwn_field(mesh, loop_pts, base_res=16, max_level=3,
         w_flat = compute_gwn_on_grid(mesh, qpts, progress=False)
         w = w_flat.reshape(nx, ny, nz)
 
-        active_mask = np.abs(w - 0.5) < float(delta_w)
+        dx_l = float(gx[1] - gx[0]) if len(gx) > 1 else 1.0
+        dy_l = float(gy[1] - gy[0]) if len(gy) > 1 else 1.0
+        dz_l = float(gz[1] - gz[0]) if len(gz) > 1 else 1.0
+
+        gw_x, gw_y, gw_z = np.gradient(w, dx_l, dy_l, dz_l)
+        grad_mag = np.sqrt(gw_x * gw_x + gw_y * gw_y + gw_z * gw_z)
+
+        r = float(refine_ratio)
+        if r <= 0.0 or r >= 1.0:
+            active_mask = np.ones_like(w, dtype=bool)
+            thresh = float("nan")
+        else:
+            q = 100.0 * (1.0 - r)
+            thresh = float(np.percentile(grad_mag, q))
+            active_mask = grad_mag >= thresh
+            if not np.any(active_mask):
+                flat_idx = int(np.argmax(grad_mag))
+                active_mask = np.zeros_like(w, dtype=bool)
+                active_mask.ravel()[flat_idx] = True
+
         n_active = int(active_mask.sum())
         n_total = int(w.size)
         w_min = float(w.min())
         w_max = float(w.max())
+        g_max = float(grad_mag.max())
 
         levels_data.append({
             "level": int(level),
@@ -1327,12 +1348,16 @@ def _compute_adaptive_gwn_field(mesh, loop_pts, base_res=16, max_level=3,
             "n_total": n_total,
             "w_min": w_min,
             "w_max": w_max,
+            "refine_ratio": float(r),
+            "grad_max": float(g_max),
         })
 
         if verbose:
             bbox_side = float(np.linalg.norm(cur_bmax - cur_bmin))
             pct = 100.0 * n_active / max(n_total, 1)
             print(f"  [AMR] L{level}: res={nx}x{ny}x{nz}, "
+                  f"refine_ratio={r:.3f}, |∇w|max={g_max:.4f}, "
+                  f"thresh={thresh:.4f}, "
                   f"active {n_active}/{n_total} ({pct:.1f}%), "
                   f"bbox side={bbox_side:.6f}, "
                   f"w∈[{w_min:.4f}, {w_max:.4f}]", flush=True)
@@ -1567,7 +1592,7 @@ def _adaptive_levels_to_arrows(levels_data, base_stride=2, length_scale=1.0,
 
 
 def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
-                           base_res=16, max_level=3, delta_w=0.1,
+                           base_res=16, max_level=3, refine_ratio=0.1,
                            pad_ratio=0.2, verbose=True,
                            gwn_mesh=None, field_stride=1,
                            arrow_stride=2, arrow_scale=1.0,
@@ -1614,7 +1639,7 @@ def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
             source_mesh, loop_pts,
             base_res=int(base_res),
             max_level=int(max_level),
-            delta_w=float(delta_w),
+            refine_ratio=float(refine_ratio),
             pad_ratio=float(pad_ratio),
             verbose=verbose,
         )
@@ -1690,6 +1715,8 @@ def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
                 "n_active": int(ld["n_active"]),
                 "n_total": int(ld["n_total"]),
                 "active_ratio": float(ld["n_active"] / max(ld["n_total"], 1)),
+                "refine_ratio": float(ld.get("refine_ratio", refine_ratio)),
+                "grad_max": float(ld.get("grad_max", float("nan"))),
                 "bbox_min": ld["bbox"][0].tolist(),
                 "bbox_max": ld["bbox"][1].tolist(),
                 "bbox_side": float(np.linalg.norm(ld["bbox"][1] - ld["bbox"][0])),
@@ -2335,7 +2362,7 @@ def visualize_boundary_component(mesh, args):
                         output_dir=diag_dir,
                         base_res=getattr(args, "gwn_adaptive_base_res", 16),
                         max_level=getattr(args, "gwn_adaptive_max_level", 3),
-                        delta_w=getattr(args, "gwn_adaptive_delta_w", 0.1),
+                        refine_ratio=getattr(args, "gwn_adaptive_refine_ratio", 0.1),
                         pad_ratio=getattr(args, "gwn_diagnose_pad_ratio", 0.2),
                         verbose=True,
                         gwn_mesh=gwn_mesh,
