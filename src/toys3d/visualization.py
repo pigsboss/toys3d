@@ -1833,6 +1833,311 @@ def _print_gwn_stage4ab(stats, verbose=True):
     print(f"\n  Stage 4.1 verdict = {verdict}")
 
 
+# ---------------------------------------------------------------------------
+# Stage 4.2：稀疏 Marching Cubes 提取
+# ---------------------------------------------------------------------------
+
+def _stage4_sparse_mc_extract(field_data, stage4ab,
+                              max_dense_cells=25_000_000,
+                              verbose=True):
+    """
+    在 Stage 4.1 保留的叶子上做稀疏 MC 提取 level = c* 的等值面。
+
+    方法：
+      1. 用保留叶子的角点值重建成稠密数组（未填充处 = c*）；
+      2. 在稠密数组上跑一次 skimage.marching_cubes（高效且数值稳定）；
+      3. 按三角形重心是否位于保留立方体内部过滤；
+      4. 重映射顶点，输出紧凑的 patch mesh。
+
+    返回 dict：success / reason / patch_mesh / n_triangles / ...
+    """
+    from skimage import measure as sk_measure
+
+    levels_data = field_data["levels"]
+    finest = levels_data[-1]
+    bmin, bmax = field_data["bbox"]
+    dx = np.asarray(field_data["dx_fine"], dtype=np.float64)
+
+    cells = np.asarray(finest["cells"], dtype=np.int64)          # (N, 3)
+    corners = np.asarray(finest["corners_w"], dtype=np.float64)  # (N, 8)
+    keep_mask = np.asarray(stage4ab["keep_mask"], dtype=bool)
+    c_star = float(stage4ab["c_star"])
+
+    kept_idx = np.where(keep_mask)[0]
+    n_kept = int(len(kept_idx))
+    if n_kept == 0:
+        return {"success": False, "reason": "no_kept_leaves",
+                "patch_mesh": None, "n_triangles": 0, "n_vertices": 0,
+                "n_leaves_with_triangles": 0, "n_leaves_empty": 0}
+
+    kept_cells = cells[kept_idx]
+    ci_min, cj_min, ck_min = kept_cells.min(axis=0)
+    ci_max, cj_max, ck_max = kept_cells.max(axis=0)
+
+    nx = int(ci_max - ci_min) + 2
+    ny = int(cj_max - cj_min) + 2
+    nz = int(ck_max - ck_min) + 2
+    if nx * ny * nz > max_dense_cells:
+        return {"success": False,
+                "reason": f"dense_too_large ({nx}x{ny}x{nz})",
+                "patch_mesh": None, "n_triangles": 0, "n_vertices": 0,
+                "n_leaves_with_triangles": 0, "n_leaves_empty": n_kept}
+
+    # 稠密数组：未填充处 = c*（正好位于临界面，不会产生假三角形）
+    w_dense = np.full((nx, ny, nz), c_star, dtype=np.float64)
+    in_kept = np.zeros((nx - 1, ny - 1, nz - 1), dtype=bool)
+
+    # 每个保留叶子的 8 个角点，按 (mm, nn, pp) 顺序：idx = mm*4 + nn*2 + pp
+    offsets = [(a, b, c, a * 4 + b * 2 + c)
+               for a in (0, 1) for b in (0, 1) for c in (0, 1)]
+
+    for kk in range(n_kept):
+        cidx = kept_cells[kk]
+        si = int(cidx[0]) - int(ci_min)
+        sj = int(cidx[1]) - int(cj_min)
+        sk = int(cidx[2]) - int(ck_min)
+        if si < 0 or sj < 0 or sk < 0:
+            continue
+        if si + 1 >= nx or sj + 1 >= ny or sk + 1 >= nz:
+            continue
+        cv = corners[kept_idx[kk]]
+        for a, b, c, idx in offsets:
+            w_dense[si + a, sj + b, sk + c] = float(cv[idx])
+        in_kept[si, sj, sk] = True
+
+    # MC
+    try:
+        verts_mc, faces_mc, _, _ = sk_measure.marching_cubes(
+            w_dense, level=c_star,
+            spacing=(float(dx[0]), float(dx[1]), float(dx[2])),
+        )
+    except Exception as e:
+        return {"success": False, "reason": f"mc_error: {e}",
+                "patch_mesh": None, "n_triangles": 0, "n_vertices": 0,
+                "n_leaves_with_triangles": 0, "n_leaves_empty": n_kept}
+
+    if len(faces_mc) == 0:
+        return {"success": False, "reason": "mc_empty",
+                "patch_mesh": None, "n_triangles": 0, "n_vertices": 0,
+                "n_leaves_with_triangles": 0, "n_leaves_empty": n_kept}
+
+    offset_world = bmin + np.array([ci_min, cj_min, ck_min],
+                                   dtype=np.float64) * dx
+    verts_world = verts_mc + offset_world[None, :]
+
+    # 按重心是否在保留立方体内部过滤
+    tri_center = verts_world[faces_mc].mean(axis=1)  # (F, 3)
+    gi = (tri_center[:, 0] - bmin[0]) / float(dx[0])
+    gj = (tri_center[:, 1] - bmin[1]) / float(dx[1])
+    gk = (tri_center[:, 2] - bmin[2]) / float(dx[2])
+    s_i = np.floor(gi).astype(np.int64) - int(ci_min)
+    s_j = np.floor(gj).astype(np.int64) - int(cj_min)
+    s_k = np.floor(gk).astype(np.int64) - int(ck_min)
+
+    valid = (
+        (s_i >= 0) & (s_i < nx - 1) &
+        (s_j >= 0) & (s_j < ny - 1) &
+        (s_k >= 0) & (s_k < nz - 1)
+    )
+    keep = np.zeros(len(faces_mc), dtype=bool)
+    if valid.any():
+        keep[valid] = in_kept[s_i[valid], s_j[valid], s_k[valid]]
+
+    n_kept_tri = int(keep.sum())
+    if n_kept_tri == 0:
+        return {"success": False, "reason": "all_triangles_filtered",
+                "patch_mesh": None, "n_triangles": 0, "n_vertices": 0,
+                "n_leaves_with_triangles": 0, "n_leaves_empty": n_kept}
+
+    faces_kept = faces_mc[keep]
+
+    # 顶点重映射
+    used = np.unique(faces_kept.ravel())
+    remap = -np.ones(len(verts_world), dtype=np.int64)
+    remap[used] = np.arange(len(used), dtype=np.int64)
+    verts_final = verts_world[used]
+    faces_final = remap[faces_kept]
+
+    patch_mesh = trimesh.Trimesh(vertices=verts_final,
+                                 faces=faces_final, process=False)
+    try:
+        patch_mesh.merge_vertices()
+    except Exception:
+        pass
+
+    # 计算产生三角形的叶子数
+    leaf_keys_kept = set(zip(
+        (kept_cells[:, 0] - ci_min).tolist(),
+        (kept_cells[:, 1] - cj_min).tolist(),
+        (kept_cells[:, 2] - ck_min).tolist(),
+    ))
+    tri_leaf_keys = set(zip(
+        s_i[keep].tolist(), s_j[keep].tolist(), s_k[keep].tolist(),
+    ))
+    n_with_tri = len(leaf_keys_kept & tri_leaf_keys)
+
+    if verbose:
+        print(f"  [Stage 4c] 稠密网格 {nx}x{ny}x{nz}, "
+              f"保留叶子 {n_kept}, "
+              f"有三角形的叶子 {n_with_tri}")
+
+    return {
+        "success": True,
+        "reason": None,
+        "patch_mesh": patch_mesh,
+        "n_triangles": n_kept_tri,
+        "n_vertices": int(len(verts_final)),
+        "n_leaves_with_triangles": n_with_tri,
+        "n_leaves_empty": n_kept - n_with_tri,
+        "dense_shape": (nx, ny, nz),
+    }
+
+
+def _stage4_topology_and_snap(loop_pts, patch_mesh,
+                              bbox_diag=None, verbose=True):
+    """
+    Stage 4d：patch 的拓扑与吸附可行性体检。
+    """
+    from scipy.spatial import cKDTree
+
+    out = {
+        "n_components": 0,
+        "chi_per_component": [],
+        "main_component_index": None,
+        "outer_ring_edges": 0,
+        "snap_dist_max": float("nan"),
+        "snap_dist_mean": float("nan"),
+        "snap_dist_p90": float("nan"),
+        "snap_dist_rel": float("nan"),
+        "snap_collisions": 0,
+    }
+
+    if patch_mesh is None or len(patch_mesh.faces) == 0:
+        return out
+
+    try:
+        comps = patch_mesh.split(only_watertight=False)
+    except Exception:
+        comps = [patch_mesh]
+
+    out["n_components"] = len(comps)
+    chi_per = []
+    for c in comps:
+        try:
+            chi_per.append(int(c.euler_number))
+        except Exception:
+            chi_per.append(None)
+    out["chi_per_component"] = chi_per
+
+    if not comps:
+        return out
+
+    loop_centroid = loop_pts.mean(axis=0)
+    d_comps = [
+        float(np.linalg.norm(
+            np.asarray(c.vertices, dtype=np.float64).mean(axis=0)
+            - loop_centroid
+        ))
+        for c in comps
+    ]
+    main_idx = int(np.argmin(d_comps))
+    out["main_component_index"] = main_idx
+    main = comps[main_idx]
+
+    # 外环边计数
+    em = {}
+    for f in np.asarray(main.faces, dtype=np.int64):
+        a, b, c = int(f[0]), int(f[1]), int(f[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            em[key] = em.get(key, 0) + 1
+    out["outer_ring_edges"] = int(sum(1 for cnt in em.values() if cnt == 1))
+
+    if len(main.vertices) == 0:
+        return out
+
+    # 只组装边界顶点集
+    boundary_verts_set = set()
+    for (a, b), cnt in em.items():
+        if cnt == 1:
+            boundary_verts_set.add(a)
+            boundary_verts_set.add(b)
+    boundary_verts = np.array(sorted(boundary_verts_set), dtype=np.int64)
+
+    if len(boundary_verts) == 0:
+        boundary_pts = np.asarray(main.vertices, dtype=np.float64)
+    else:
+        boundary_pts = np.asarray(main.vertices, dtype=np.float64)[boundary_verts]
+
+    tree = cKDTree(boundary_pts)
+    d_loop, nn_idx = tree.query(loop_pts)
+
+    out["snap_dist_max"] = float(np.max(d_loop))
+    out["snap_dist_mean"] = float(np.mean(d_loop))
+    out["snap_dist_p90"] = float(np.percentile(d_loop, 90))
+    if bbox_diag is not None and bbox_diag > 0:
+        out["snap_dist_rel"] = float(out["snap_dist_max"] / bbox_diag)
+
+    # 碰撞：相邻 loop 顶点映射到同一个 patch 边界顶点
+    n_loop = len(loop_pts)
+    collisions = 0
+    for i in range(n_loop):
+        j = (i + 1) % n_loop
+        if nn_idx[i] == nn_idx[j]:
+            collisions += 1
+    out["snap_collisions"] = int(collisions)
+
+    return out
+
+
+def _print_gwn_stage4cd(mc_stats, topo_stats, verbose=True):
+    if not verbose:
+        return
+    print("\n=== Stage 4c: 稀疏 MC 提取 ===")
+    ms = mc_stats
+    print(f"  success            = {ms.get('success')}")
+    if not ms.get("success"):
+        print(f"  reason             = {ms.get('reason')}")
+        return
+    print(f"  n_triangles        = {ms['n_triangles']}")
+    print(f"  n_vertices         = {ms['n_vertices']}")
+    print(f"  n_leaves_with_tri  = {ms['n_leaves_with_triangles']}")
+    print(f"  n_leaves_empty     = {ms['n_leaves_empty']}")
+    flag_ok = "[OK]" if ms['n_leaves_empty'] < 0.2 * (
+        ms['n_leaves_empty'] + ms['n_leaves_with_triangles']
+    ) else "[WARN]"
+    print(f"  empty_frac_flag    = {flag_ok}")
+
+    print("\n=== Stage 4d: 拓扑 + 吸附 ===")
+    ts = topo_stats
+    print(f"  n_components       = {ts['n_components']}")
+    print(f"  chi_per_component  = {ts['chi_per_component']}")
+    print(f"  outer_ring_edges   = {ts['outer_ring_edges']}")
+
+    cov_flag = "OK" if ts['n_components'] == 1 else "WARN"
+    print(f"  single_component   = [{cov_flag}]")
+
+    rel = ts.get("snap_dist_rel", float("nan"))
+    flag_snap = "OK" if (np.isfinite(rel) and rel < 0.01) else \
+                ("WARN" if np.isfinite(rel) and rel < 0.05 else "FAIL")
+    print(f"  snap_dist_max      = {ts['snap_dist_max']:.6f}")
+    print(f"  snap_dist_mean     = {ts['snap_dist_mean']:.6f}")
+    print(f"  snap_dist_p90      = {ts['snap_dist_p90']:.6f}")
+    print(f"  snap_dist_rel      = {rel:.6f}  [{flag_snap}]")
+    print(f"  snap_collisions    = {ts['snap_collisions']}")
+
+    verdict = "ok_to_proceed"
+    if not ms.get("success"):
+        verdict = f"mc_{ms.get('reason', 'failed')}"
+    elif ts['n_components'] != 1:
+        verdict = "patch_multi_component"
+    elif ts['snap_collisions'] > 0:
+        verdict = "boundary_collapsed"
+    elif not np.isfinite(rel) or rel >= 0.05:
+        verdict = "snap_too_far"
+    print(f"\n  Stage 4.2 verdict = {verdict}")
+
+
 def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
                            base_res=16, max_level=3, refine_ratio=0.1,
                            pad_ratio=0.2, distance_factor=20.0,
@@ -1892,6 +2197,37 @@ def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
                 traceback.print_exc()
             stage4_stats = None
 
+    stage4_mc_stats = None
+    stage4_topo_stats = None
+    stage4_patch_mesh = None
+
+    if stage4:
+        try:
+            stage4_mc_stats = _stage4_sparse_mc_extract(
+                field_data, stage4_stats, verbose=verbose,
+            )
+            if stage4_mc_stats.get("patch_mesh") is not None:
+                stage4_patch_mesh = stage4_mc_stats["patch_mesh"]
+                bbox_vec = field_data["bbox"][1] - field_data["bbox"][0]
+                bbox_diag = float(np.linalg.norm(bbox_vec))
+                stage4_topo_stats = _stage4_topology_and_snap(
+                    loop_pts, stage4_patch_mesh,
+                    bbox_diag=bbox_diag, verbose=verbose,
+                )
+                _print_gwn_stage4cd(stage4_mc_stats, stage4_topo_stats,
+                                    verbose=verbose)
+            else:
+                if verbose:
+                    print("  [Stage 4c] 未生成 patch mesh")
+        except Exception as e:
+            if verbose:
+                print(f"  [Stage 4.2] 分析失败: {e}", flush=True)
+                import traceback
+                traceback.print_exc()
+            stage4_mc_stats = None
+            stage4_topo_stats = None
+            stage4_patch_mesh = None
+
     levels_data = field_data["levels"]
 
     pc = None
@@ -1949,6 +2285,9 @@ def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
         "stats": stats,
         "slice_paths": [],
         "stage4_stats": stage4_stats,
+        "stage4_mc_stats": stage4_mc_stats,
+        "stage4_topo_stats": stage4_topo_stats,
+        "stage4_patch_mesh": stage4_patch_mesh,
     }
 
 
@@ -2619,6 +2958,16 @@ def visualize_boundary_component(mesh, args):
                         scene.add_geometry(arr)
                         print(f"  [GWN-AMR] 箭头已叠加: "
                               f"{len(arr.faces)} 面")
+
+                    patch_mesh = diag.get("stage4_patch_mesh")
+                    if patch_mesh is not None and len(patch_mesh.faces) > 0:
+                        vis_patch = patch_mesh.copy()
+                        vis_patch.visual.face_colors = [255, 215, 0, 210]
+                        if args.double_sided:
+                            vis_patch = make_double_sided(vis_patch)
+                        scene.add_geometry(vis_patch)
+                        print(f"  [GWN-AMR][Stage4] patch 已叠加: "
+                              f"{len(vis_patch.faces)} 面")
 
                     for sp in diag.get("slice_paths", []):
                         print(f"  [GWN-AMR] slice: {sp}")
