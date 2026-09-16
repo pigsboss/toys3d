@@ -1440,6 +1440,19 @@ def main():
              "数量太多时可设 2/4/8。",
     )
     parser.add_argument(
+        "--gwn-adaptive-cube-alpha",
+        type=float,
+        default=40,
+        help="AMR 立方体不透明度（0-255），默认 40（很低，便于观察等值面）。"
+             "设为 180 可恢复之前较实的显示。",
+    )
+    parser.add_argument(
+        "--gwn-adaptive-focus",
+        action="store_true",
+        help="聚焦模式：隐藏 AMR 立方体、点云、梯度箭头，只显示孔洞边界、"
+             "邻域面片与提取出的等值面（patch）。用于直接观察补片与 loop 的关系。",
+    )
+    parser.add_argument(
         "--gwn-stage4",
         action="store_true",
         help="在 --gwn-adaptive 之后启用 Stage 4.1 分析："

@@ -1586,7 +1586,7 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
     }
 
 
-def _amr_cells_to_cube_mesh(levels_data, mode="active", stride=1, alpha=180):
+def _amr_cells_to_cube_mesh(levels_data, mode="active", stride=1, alpha=40):
     """
     将 AMR 立方体渲染为网格。
 
@@ -2246,6 +2246,8 @@ def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
                            arrow_stride=2, arrow_scale=1.0,
                            arrow_min_mag_frac=0.001,
                            cube_mode="active", cube_stride=1,
+                           cube_alpha=40,
+                           focus_patch=False,
                            stage4=False, stage4_target_res=128):
     loop_vertices = [int(v) for v in loop_vertices]
     n = len(loop_vertices)
@@ -2330,34 +2332,47 @@ def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
 
     levels_data = field_data["levels"]
 
-    pc = None
-    try:
-        pc = _amr_cells_to_point_cloud(levels_data, alpha=180)
-    except Exception as e:
+    if focus_patch:
+        # 聚焦模式：只保留 patch（下游由调用方叠加），隐藏立方体/点云/箭头
+        pc = None
+        arrows = None
+        arrow_stats = {"n_arrows": 0}
+        cubes = None
         if verbose:
-            print(f"  [GWN-AMR] 点云构建失败: {e}", flush=True)
+            print("  [GWN-AMR] 聚焦模式：已隐藏立方体、点云与梯度箭头",
+                  flush=True)
+    else:
+        pc = None
+        try:
+            pc = _amr_cells_to_point_cloud(levels_data, alpha=180)
+        except Exception as e:
+            if verbose:
+                print(f"  [GWN-AMR] 点云构建失败: {e}", flush=True)
 
-    arrows = None
-    arrow_stats = {"n_arrows": 0}
-    try:
-        arrows, arrow_stats = _amr_cells_to_arrows(
-            levels_data,
-            stride=int(arrow_stride),
-            length_scale=float(arrow_scale),
-            min_mag_frac=float(arrow_min_mag_frac),
-        )
-    except Exception as e:
-        if verbose:
-            print(f"  [GWN-AMR] 箭头构建失败: {e}", flush=True)
+        arrows = None
+        arrow_stats = {"n_arrows": 0}
+        try:
+            arrows, arrow_stats = _amr_cells_to_arrows(
+                levels_data,
+                stride=int(arrow_stride),
+                length_scale=float(arrow_scale),
+                min_mag_frac=float(arrow_min_mag_frac),
+            )
+        except Exception as e:
+            if verbose:
+                print(f"  [GWN-AMR] 箭头构建失败: {e}", flush=True)
 
-    cubes = None
-    try:
-        cubes = _amr_cells_to_cube_mesh(
-            levels_data, mode=cube_mode, stride=int(cube_stride), alpha=180,
-        )
-    except Exception as e:
-        if verbose:
-            print(f"  [GWN-AMR] 立方体构建失败: {e}", flush=True)
+        cubes = None
+        try:
+            cubes = _amr_cells_to_cube_mesh(
+                levels_data,
+                mode=cube_mode,
+                stride=int(cube_stride),
+                alpha=int(cube_alpha),
+            )
+        except Exception as e:
+            if verbose:
+                print(f"  [GWN-AMR] 立方体构建失败: {e}", flush=True)
 
     stats = {
         "loop_vertex_count": int(n),
@@ -3035,6 +3050,12 @@ def visualize_boundary_component(mesh, args):
                         cube_stride=getattr(
                             args, "gwn_adaptive_cube_stride", 1
                         ),
+                        cube_alpha=getattr(
+                            args, "gwn_adaptive_cube_alpha", 40
+                        ),
+                        focus_patch=getattr(
+                            args, "gwn_adaptive_focus", False
+                        ),
                         stage4=getattr(args, "gwn_stage4", False),
                         stage4_target_res=getattr(
                             args, "gwn_stage4_target_res", 128
@@ -3062,7 +3083,7 @@ def visualize_boundary_component(mesh, args):
                     patch_mesh = diag.get("stage4_patch_mesh")
                     if patch_mesh is not None and len(patch_mesh.faces) > 0:
                         vis_patch = patch_mesh.copy()
-                        vis_patch.visual.face_colors = [255, 215, 0, 210]
+                        vis_patch.visual.face_colors = [255, 215, 0, 235]
                         if args.double_sided:
                             vis_patch = make_double_sided(vis_patch)
                         scene.add_geometry(vis_patch)
