@@ -1474,25 +1474,24 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
                 if j is not None:
                     forced[j] = True
 
-        # —— 方案 A: 等值面穿过判据 + 2D 投影约束 ——
-        # cross_raw: 8 角点跨过 c*（等值面穿过此 cell）。
-        # 但 loop 之外、与网格面平行的过渡带 cell 也满足 cross_raw，
-        # 它们会在补片上产生大量伪小洞（Stage 4.2 中 chi=-46 的根因）。
-        # 加 2D 投影约束：只保留投影落在 loop 内部的 cross cell。
+        # 等值面穿过判据：8 角点跨过 c* 的 cell 一律纳入。
+        # 撤销此前的"2D 投影约束"——它会切断 loop 附近各 cell 之间的
+        # 物理连接，把本该连通的一片等值面切成数十至数百块碎片
+        # （Stage 4.2 中 n_components 从 1 升到数十以上）。碎片化将由
+        # 独立的拓扑后处理（fill_holes）处理，而不是在 AMR 阶段硬切。
         w_min_c = cur_corners.min(axis=1)
         w_max_c = cur_corners.max(axis=1)
         cross_raw = (w_min_c < c_star_auto) & (c_star_auto < w_max_c)
+        cross = cross_raw
 
+        # 2D 投影量仍计算，仅作诊断打印（不影响 cross 判定）。
         rel_cur = centers_world - loop_centroid[None, :]
         u_coord = rel_cur @ loop_u
         v_coord = rel_cur @ loop_v
         n_coord = rel_cur @ loop_n
-
         inside_2d = _points_in_polygon_2d(
             np.column_stack([u_coord, v_coord]), loop_2d
         )
-        near_plane = np.abs(n_coord) < n_plane_tol
-        cross = cross_raw & (inside_2d | ~near_plane)
 
         n_active_from_grad = int(active.sum())
         n_forced = int(forced.sum())
