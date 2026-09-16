@@ -1440,6 +1440,21 @@ def main():
              "数量太多时可设 2/4/8。",
     )
     parser.add_argument(
+        "--gwn-stage4",
+        action="store_true",
+        help="在 --gwn-adaptive 之后启用 Stage 4.1 分析："
+             "计算 c*=median(w(loop))、报告其稳定性、"
+             "并按 c* 过滤 AMR 最细层叶子，输出稀疏采样比率。"
+             "本阶段不生成 MC 三角形。",
+    )
+    parser.add_argument(
+        "--gwn-stage4-target-res",
+        type=int,
+        default=128,
+        help="Stage 4 目标分辨率提示（当前仅记录，不参与计算）。"
+             "用于日后与 AMR 最细层 R_target_estimate 比对。",
+    )
+    parser.add_argument(
         "--print-camera-info",
         action="store_true",
         help="在可视化窗口关闭后输出窗口大小、摄像机位置/朝向等参数"

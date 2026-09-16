@@ -1458,6 +1458,7 @@ def _compute_amr_gwn_field_octree(mesh, loop_pts, base_res=16, max_level=3,
         "levels": levels_data,
         "bbox": (bmin, bmax),
         "dx_fine": dx,
+        "n_w_evaluated": int(len(w_cache)),
     }
 
 
@@ -1653,6 +1654,155 @@ def _amr_cells_to_arrows(levels_data, stride=2, alpha=220,
     return arrow_mesh, {"n_arrows": total}
 
 
+def _gwn_stage4ab_analyze(source_mesh, loop_pts, field_data, verbose=True):
+    """
+    Stage 4a + 4b：
+      4a — 计算 c* = median(w(loop_pts))，并报告其稳定性指标；
+      4b — 按 (w_min < c* < w_max) 与"含 loop 顶点"过滤最细层的叶子，
+           报告稀疏采样比率与 loop 覆盖率。
+
+    不生成任何 MC 三角形。
+    """
+    from scipy.spatial import cKDTree
+
+    loop_pts = np.asarray(loop_pts, dtype=np.float64)
+    n_loop = int(loop_pts.shape[0])
+
+    # ---- 4a: c* ----
+    w_loop = compute_gwn_on_grid(source_mesh, loop_pts, progress=False)
+    c_star = float(np.median(w_loop))
+    c_star_std = float(np.std(w_loop))
+    c_star_iqr = float(np.percentile(w_loop, 75) - np.percentile(w_loop, 25))
+
+    levels_data = field_data["levels"]
+    bmin, bmax = field_data["bbox"]
+    bbox_size = bmax - bmin
+
+    w_min_all = float(min(ld["corners_w"].min() for ld in levels_data))
+    w_max_all = float(max(ld["corners_w"].max() for ld in levels_data))
+    w_span = max(w_max_all - w_min_all, 1e-12)
+    c_star_rel_std = c_star_std / w_span
+
+    # ---- 4b: 叶子过滤 ----
+    finest = levels_data[-1]
+    cells = finest["cells"]
+    corners = finest["corners_w"]          # (N, 8)
+    cell_side = np.asarray(finest["cell_side_world"], dtype=np.float64)
+    n_leaves_total = int(len(cells))
+
+    w_min_cell = corners.min(axis=1)
+    w_max_cell = corners.max(axis=1)
+    cross_mask = (w_min_cell < c_star) & (c_star < w_max_cell)
+
+    # 每 cell 中心的世界坐标
+    centers = bmin[None, :] + (cells + 0.5) * cell_side[None, :]
+
+    # force：loop 顶点所在的最近 cell
+    if n_loop > 0:
+        tree = cKDTree(centers)
+        _, nearest = tree.query(loop_pts)
+        forced_idx = np.unique(np.asarray(nearest, dtype=np.int64))
+        forced_mask = np.zeros(n_leaves_total, dtype=bool)
+        forced_mask[forced_idx] = True
+    else:
+        forced_mask = np.zeros(n_leaves_total, dtype=bool)
+
+    keep_mask = cross_mask | forced_mask
+
+    n_leaves_cross = int(cross_mask.sum())
+    n_leaves_forced = int(forced_mask.sum())
+    n_leaves_both = int((cross_mask & forced_mask).sum())
+    n_leaves_kept = int(keep_mask.sum())
+
+    # loop 覆盖检查：每个 loop 顶点是否落在某个 L_max cell 内
+    if n_loop > 0:
+        tree = cKDTree(centers)
+        d_loop_to_finest, _ = tree.query(loop_pts)
+        cell_half_diag = 0.5 * float(np.sqrt(np.sum(cell_side ** 2)))
+        loop_covered = d_loop_to_finest < cell_half_diag * 1.2
+        n_loop_covered = int(loop_covered.sum())
+    else:
+        n_loop_covered = 0
+    loop_coverage_ratio = n_loop_covered / max(n_loop, 1)
+
+    # 稀疏度：L_max 分辨率下的等效均匀网格 cell 数
+    if float(cell_side.max()) > 0:
+        R_target_estimate = int(round(
+            float(np.max(bbox_size) / np.max(cell_side))
+        ))
+    else:
+        R_target_estimate = 0
+    n_uniform_equiv = R_target_estimate ** 3
+    sparsity_factor = n_uniform_equiv / max(n_leaves_kept, 1)
+
+    n_w_evaluated = int(field_data.get("n_w_evaluated", -1))
+
+    return {
+        "n_loop": n_loop,
+        "c_star": c_star,
+        "c_star_std": c_star_std,
+        "c_star_iqr": c_star_iqr,
+        "w_min": w_min_all,
+        "w_max": w_max_all,
+        "w_span": w_span,
+        "c_star_rel_std": c_star_rel_std,
+        "n_leaves_total": n_leaves_total,
+        "n_leaves_cross": n_leaves_cross,
+        "n_leaves_forced": n_leaves_forced,
+        "n_leaves_both": n_leaves_both,
+        "n_leaves_kept": n_leaves_kept,
+        "loop_coverage_ratio": loop_coverage_ratio,
+        "n_loop_covered": n_loop_covered,
+        "R_target_estimate": R_target_estimate,
+        "n_uniform_equiv": n_uniform_equiv,
+        "sparsity_factor": sparsity_factor,
+        "n_w_evaluated": n_w_evaluated,
+        "keep_mask": keep_mask,
+    }
+
+
+def _print_gwn_stage4ab(stats, verbose=True):
+    if not verbose:
+        return
+    ns = stats
+    print("\n=== Stage 4a: c* 稳定性 ===")
+    print(f"  c_star            = {ns['c_star']:+.6f}")
+    print(f"  c_star_std        = {ns['c_star_std']:.6f}")
+    print(f"  c_star_iqr        = {ns['c_star_iqr']:.6f}")
+    print(f"  w range (AMR)     = [{ns['w_min']:+.4f}, {ns['w_max']:+.4f}]")
+    rel = ns["c_star_rel_std"]
+    flag_rel = "OK" if rel < 0.15 else ("WARN" if rel < 0.4 else "FAIL")
+    print(f"  c_star_rel_std    = {rel:.4f}  [{flag_rel}]")
+
+    print("\n=== Stage 4b: 稀疏叶子覆盖 ===")
+    print(f"  R_target_estimate = {ns['R_target_estimate']}")
+    print(f"  n_leaves_total    = {ns['n_leaves_total']}")
+    print(f"  n_leaves_cross    = {ns['n_leaves_cross']}   (w_min < c* < w_max)")
+    print(f"  n_leaves_forced   = {ns['n_leaves_forced']}   (loop 顶点所在 cell)")
+    print(f"  n_leaves_both     = {ns['n_leaves_both']}")
+    print(f"  n_leaves_kept     = {ns['n_leaves_kept']}")
+    print(f"  n_uniform_equiv   = {ns['n_uniform_equiv']}")
+    sp = ns["sparsity_factor"]
+    flag_sp = "OK" if sp > 20 else ("WARN" if sp > 5 else "FAIL")
+    print(f"  sparsity_factor   = {sp:.1f}  [{flag_sp}]")
+    cov = ns["loop_coverage_ratio"]
+    flag_cov = "OK" if cov > 0.95 else ("WARN" if cov > 0.7 else "FAIL")
+    print(f"  loop_coverage     = {ns['n_loop_covered']} / {ns['n_loop']} "
+          f"({100.0 * cov:.1f}%)  [{flag_cov}]")
+    print(f"  n_w_evaluated     = {ns['n_w_evaluated']}   (GWN 实际求值次数)")
+
+    verdict = "ok_to_proceed"
+    if ns["n_leaves_total"] == 0:
+        verdict = "no_leaves_at_finest_level"
+    elif ns["n_leaves_kept"] == 0:
+        verdict = "no_leaves_kept"
+    elif ns["n_leaves_cross"] == 0:
+        verdict = "no_cells_cross_c_star"
+    elif cov < 0.7:
+        verdict = "loop_coverage_too_low"
+    print(f"\n  Stage 4.1 verdict = {verdict}")
+
+
 def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
                            base_res=16, max_level=3, refine_ratio=0.1,
                            pad_ratio=0.2, distance_factor=20.0,
@@ -1660,7 +1810,8 @@ def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
                            gwn_mesh=None,
                            arrow_stride=2, arrow_scale=1.0,
                            arrow_min_mag_frac=0.001,
-                           cube_mode="active", cube_stride=1):
+                           cube_mode="active", cube_stride=1,
+                           stage4=False, stage4_target_res=128):
     loop_vertices = [int(v) for v in loop_vertices]
     n = len(loop_vertices)
     if n < 3:
@@ -1696,6 +1847,20 @@ def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
             print(f"  [GWN-AMR] 场计算失败: {e}", flush=True)
         return {"point_cloud": None, "arrows": None, "cubes": None,
                 "stats": {"error": str(e)}, "slice_paths": []}
+
+    stage4_stats = None
+    if stage4:
+        try:
+            stage4_stats = _gwn_stage4ab_analyze(
+                source_mesh, loop_pts, field_data, verbose=verbose,
+            )
+            _print_gwn_stage4ab(stage4_stats, verbose=verbose)
+        except Exception as e:
+            if verbose:
+                print(f"  [GWN-AMR] Stage 4.1 分析失败: {e}", flush=True)
+                import traceback
+                traceback.print_exc()
+            stage4_stats = None
 
     levels_data = field_data["levels"]
 
@@ -1753,6 +1918,7 @@ def _gwn_adaptive_diagnose(mesh, loop_vertices, output_dir=None,
         "cubes": cubes,
         "stats": stats,
         "slice_paths": [],
+        "stage4_stats": stage4_stats,
     }
 
 
@@ -2399,6 +2565,10 @@ def visualize_boundary_component(mesh, args):
                         ),
                         cube_stride=getattr(
                             args, "gwn_adaptive_cube_stride", 1
+                        ),
+                        stage4=getattr(args, "gwn_stage4", False),
+                        stage4_target_res=getattr(
+                            args, "gwn_stage4_target_res", 128
                         ),
                     )
 
