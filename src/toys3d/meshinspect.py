@@ -1426,15 +1426,6 @@ def main():
              "设为 0 或负值禁用。",
     )
     parser.add_argument(
-        "--gwn-adaptive-cross-factor",
-        type=float,
-        default=5.0,
-        help="AMR '等值面穿过' 判据的 3D 球距离约束系数：只保留距 loop "
-             "小于 cross_factor × loop 中位边长的 cell。这是为了排除沿网格"
-             "表面延伸过远的 '外壳'（否则 cap 与 shell 会被一体提取，导致 "
-             "outer_ring / Hausdorff 远超 loop 尺度）。设为 0 或负值禁用。",
-    )
-    parser.add_argument(
         "--gwn-adaptive-cube-mode",
         choices=["active", "leaves"],
         default="active",
