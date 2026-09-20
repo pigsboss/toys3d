@@ -3043,6 +3043,16 @@ def visualize_boundary_component(mesh, args):
             else:
                 print("  [WARN] 未找到有效的健康孔洞边界环")
 
+    # ---- GWN Loop 实验模式：自动抑制 AMR 可视化 ----
+    _gwn_loop_experiment_mode = (
+        getattr(args, "gwn_loop_signal", False) or
+        getattr(args, "gwn_loop_trace", False)
+    )
+    if _gwn_loop_experiment_mode:
+        # 实验模式下隐藏 AMR 立方体/点云/箭头，避免与追踪线叠加冲突
+        # （focus_patch 只隐藏这三类，Stage 4 patch 仍由下游叠加，保持可见）
+        args.gwn_adaptive_focus = True
+
     # ---- GWN + MC 诊断（Stage 0 研究用） ----
     if getattr(args, "gwn_diagnose", False):
         loop_for_gwn = comp.get("healthy_hole_vertex_indices") or comp.get("vertices") or []
@@ -3198,6 +3208,18 @@ def visualize_boundary_component(mesh, args):
                     print(f"  [GWN][ERROR] {e}")
                     traceback.print_exc()
 
+    # ---- GWN Loop 信号 + 梯度线追踪实验 ----
+    if _gwn_loop_experiment_mode:
+        loop_for_exp = (comp.get("healthy_hole_vertex_indices")
+                        or comp.get("vertices") or [])
+        if not loop_for_exp or len(loop_for_exp) < 3:
+            print("  [GWN-EXP] 无可用 loop，跳过实验")
+        else:
+            _gwn_loop_experiment(
+                mesh, loop_for_exp, args, scene,
+                effective_boundary_type, boundary_id,
+            )
+
     if getattr(args, "debug_scene", False):
         print_scene_debug_info(scene, title="Boundary Component Scene Debug Info")
 
@@ -3234,3 +3256,242 @@ def visualize_boundary_component(mesh, args):
             args,
             scene_translation=(-camera_center if camera_center is not None else None),
         )
+
+
+def _gwn_loop_experiment(mesh, loop_vertices, args, scene,
+                         boundary_type, boundary_id):
+    """
+    实验：GWN 沿 loop 的信号 + 沿梯度线的剖面。
+
+    输出：
+      - loop_gwn_signal.png（w(s)、|∇w|(s)、rolling σ(w) 三行子图）
+      - gradient_trace_w.png / gradient_trace_gmag.png
+        （每个采样顶点一张小图，蓝=+∇w 方向，红=-∇w 方向）
+      - 3D 叠加：追踪线点云，按 w 值着色（蓝=w≈-1，红=w≈0）
+    """
+    loop_vertices = [int(v) for v in loop_vertices]
+    n = len(loop_vertices)
+    loop_pts = np.asarray(mesh.vertices[loop_vertices], dtype=np.float64)
+
+    output_dir = (Path(args.boundary_data_dir) / "gwn_loop_exp"
+                  / f"{boundary_type}_{boundary_id}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---- GWN 计算源（与 AMR 路径同规则：可用组件 PLY 加速） ----
+    gwn_mesh = None
+    gwn_component_ply = getattr(args, "gwn_component_ply", None)
+    if gwn_component_ply:
+        cpath = Path(gwn_component_ply)
+        if cpath.exists():
+            try:
+                gwn_mesh = trimesh.load(str(cpath), force="mesh", process=False)
+                if not isinstance(gwn_mesh, trimesh.Trimesh):
+                    gwn_mesh = gwn_mesh.dump(concatenate=True)
+                print(f"  [GWN-EXP] 使用组件 PLY: {cpath}")
+            except Exception as e:
+                print(f"  [GWN-EXP] 组件 PLY 加载失败，回退到全网格: {e}")
+
+    source_mesh = gwn_mesh if gwn_mesh is not None else mesh
+    print(f"  [GWN-EXP] GWN 计算源: {len(source_mesh.vertices)} 顶点, "
+          f"{len(source_mesh.faces)} 面")
+
+    source_mesh, _ = _ensure_consistent_winding(source_mesh, verbose=True)
+
+    # ---- 几何常数 ----
+    edges = np.roll(loop_pts, -1, axis=0) - loop_pts
+    edge_lens = np.linalg.norm(edges, axis=1)
+    med_edge = float(np.median(edge_lens))
+    eps_grad = max(med_edge * 0.1, 1e-9)
+
+    def _eval_w_and_grad(pts):
+        """同时求 w 和 ∇w（中心差分）。pts: (N, 3)"""
+        pts = np.asarray(pts, dtype=np.float64)
+        w = compute_gwn_on_grid(source_mesh, pts, progress=False)
+        grad = np.zeros((len(pts), 3), dtype=np.float64)
+        for axis in range(3):
+            off = np.zeros(3)
+            off[axis] = eps_grad
+            wp = compute_gwn_on_grid(source_mesh, pts + off[None, :],
+                                     progress=False)
+            wm = compute_gwn_on_grid(source_mesh, pts - off[None, :],
+                                     progress=False)
+            grad[:, axis] = (wp - wm) / (2.0 * eps_grad)
+        return w, grad
+
+    # ---- Part 1: Loop 信号 ----
+    if getattr(args, "gwn_loop_signal", False):
+        print("\n=== Loop GWN 信号 ===")
+
+        w_loop, grad_loop = _eval_w_and_grad(loop_pts)
+        grad_mag_loop = np.linalg.norm(grad_loop, axis=1)
+        s = np.concatenate([[0.0], np.cumsum(edge_lens[:-1])])
+
+        print(f"  w(loop): min={w_loop.min():.4f}, max={w_loop.max():.4f}, "
+              f"median={np.median(w_loop):.4f}, std={w_loop.std():.4f}, "
+              f"iqr={np.percentile(w_loop, 75) - np.percentile(w_loop, 25):.4f}")
+        print(f"  |∇w|(loop): min={grad_mag_loop.min():.4f}, "
+              f"max={grad_mag_loop.max():.4f}, "
+              f"median={np.median(grad_mag_loop):.4f}")
+
+        win_frac = 0.05
+        win_size = max(3, int(n * win_frac))
+        half = win_size // 2
+        w_rolling_std = np.zeros(n)
+        for i in range(n):
+            lo = max(0, i - half)
+            hi = min(n, i + half + 1)
+            w_rolling_std[i] = np.std(w_loop[lo:hi])
+
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        fig, axes = plt.subplots(3, 1, figsize=(14, 10), sharex=True)
+        axes[0].plot(s, w_loop, 'b.-', markersize=2, linewidth=0.8)
+        axes[0].axhline(np.median(w_loop), color='r', linestyle='--',
+                        label=f'median={np.median(w_loop):.4f}')
+        axes[0].set_ylabel('w')
+        axes[0].set_title('GWN along loop')
+        axes[0].legend()
+
+        axes[1].plot(s, grad_mag_loop, 'g.-', markersize=2, linewidth=0.8)
+        axes[1].set_ylabel('|∇w|')
+        axes[1].set_title('|∇w| along loop')
+
+        axes[2].plot(s, w_rolling_std, 'm.-', markersize=2, linewidth=0.8)
+        axes[2].set_ylabel('σ(w) rolling')
+        axes[2].set_xlabel('arc length s')
+        axes[2].set_title(f'Rolling std (window={win_frac*100:.0f}% loop)')
+
+        fig.tight_layout()
+        out_path = output_dir / "loop_gwn_signal.png"
+        fig.savefig(out_path, dpi=150)
+        plt.close(fig)
+        print(f"  信号图已保存: {out_path}")
+
+    # ---- Part 2: 梯度线追踪（按 n_trace 向量化） ----
+    if getattr(args, "gwn_loop_trace", False):
+        print("\n=== 梯度线追踪 ===")
+        n_trace = min(getattr(args, "gwn_loop_trace_num", 24), n)
+        n_steps = getattr(args, "gwn_loop_trace_steps", 100)
+        trace_length = getattr(args, "gwn_loop_trace_length", None)
+        if trace_length is None or trace_length <= 0:
+            trace_length = med_edge * 40.0
+        step_size = trace_length / n_steps
+
+        trace_indices = np.linspace(0, n - 1, n_trace, dtype=int)
+        starts = loop_pts[trace_indices].copy()
+
+        print(f"  追踪 {n_trace} 个顶点, 每线 {n_steps} 步, "
+              f"步长={step_size:.4f}, 总长={trace_length:.4f}")
+
+        trace_data = {}
+        for direction_name, sign in [("+", 1.0), ("-", -1.0)]:
+            pos = starts.copy()                                   # (T, 3)
+            path = np.zeros((n_trace, n_steps + 1, 3), dtype=np.float64)
+            w_line = np.zeros((n_trace, n_steps + 1), dtype=np.float64)
+            gmag_line = np.zeros((n_trace, n_steps + 1), dtype=np.float64)
+
+            path[:, 0, :] = pos
+            w0, grad = _eval_w_and_grad(pos)
+            w_line[:, 0] = w0
+            gmag_line[:, 0] = np.linalg.norm(grad, axis=1)
+
+            for step in range(n_steps):
+                gnorm = np.maximum(
+                    np.linalg.norm(grad, axis=1, keepdims=True), 1e-15
+                )
+                pos = pos + sign * step_size * grad / gnorm
+                path[:, step + 1, :] = pos
+                w_s, grad = _eval_w_and_grad(pos)
+                w_line[:, step + 1] = w_s
+                gmag_line[:, step + 1] = np.linalg.norm(grad, axis=1)
+
+            step_dists = np.linalg.norm(np.diff(path, axis=1), axis=2)
+            dists = np.concatenate(
+                [np.zeros((n_trace, 1)), np.cumsum(step_dists, axis=1)],
+                axis=1,
+            )
+            if sign < 0:
+                dists = -dists
+
+            trace_data[direction_name] = (path, w_line, gmag_line, dists)
+
+        # ---- 剖面图 ----
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        n_cols = 4
+        n_rows = (n_trace + n_cols - 1) // n_cols
+        fig_w, axes_w = plt.subplots(n_rows, n_cols,
+                                     figsize=(4 * n_cols, 3 * n_rows),
+                                     squeeze=False)
+        fig_g, axes_g = plt.subplots(n_rows, n_cols,
+                                     figsize=(4 * n_cols, 3 * n_rows),
+                                     squeeze=False)
+
+        for ti in range(n_trace):
+            row, col = ti // n_cols, ti % n_cols
+            vi = int(trace_indices[ti])
+
+            _, wp, gp, dp = trace_data["+"]
+            _, wn, gn, dn = trace_data["-"]
+
+            axes_w[row][col].plot(dp[ti], wp[ti], color='tab:blue',
+                                  linewidth=0.8)
+            axes_w[row][col].plot(dn[ti], wn[ti], color='tab:red',
+                                  linewidth=0.8)
+            axes_w[row][col].set_title(f'v{vi}', fontsize=8)
+            axes_w[row][col].tick_params(labelsize=6)
+
+            axes_g[row][col].plot(dp[ti], gp[ti], color='tab:blue',
+                                  linewidth=0.8)
+            axes_g[row][col].plot(dn[ti], gn[ti], color='tab:red',
+                                  linewidth=0.8)
+            axes_g[row][col].set_title(f'v{vi}', fontsize=8)
+            axes_g[row][col].tick_params(labelsize=6)
+
+        for row in range(n_rows):
+            for col in range(n_cols):
+                ti = row * n_cols + col
+                if ti >= n_trace:
+                    axes_w[row][col].set_visible(False)
+                    axes_g[row][col].set_visible(False)
+
+        fig_w.suptitle('w along gradient lines (blue=+∇w, red=-∇w)',
+                       fontsize=12)
+        fig_w.tight_layout()
+        out_w = output_dir / "gradient_trace_w.png"
+        fig_w.savefig(out_w, dpi=120)
+        plt.close(fig_w)
+
+        fig_g.suptitle('|∇w| along gradient lines', fontsize=12)
+        fig_g.tight_layout()
+        out_g = output_dir / "gradient_trace_gmag.png"
+        fig_g.savefig(out_g, dpi=120)
+        plt.close(fig_g)
+
+        print(f"  w 剖面图已保存: {out_w}")
+        print(f"  |∇w| 剖面图已保存: {out_g}")
+
+        # ---- 3D 叠加（合并两个方向） ----
+        all_pts_list = []
+        all_cols_list = []
+        for direction_name in ("+", "-"):
+            path, w_line, _, _ = trace_data[direction_name]
+            pts_flat = path.reshape(-1, 3)
+            w_flat = w_line.reshape(-1)
+            t = np.clip(w_flat + 1.0, 0.0, 1.0)
+            colors = np.zeros((len(pts_flat), 4), dtype=np.uint8)
+            colors[:, 0] = (255 * t).astype(np.uint8)
+            colors[:, 2] = (255 * (1.0 - t)).astype(np.uint8)
+            colors[:, 3] = 200
+            all_pts_list.append(pts_flat)
+            all_cols_list.append(colors)
+
+        all_pts = np.vstack(all_pts_list)
+        all_cols = np.vstack(all_cols_list)
+        pc = trimesh.PointCloud(all_pts, all_cols)
+        scene.add_geometry(pc)
+        print(f"  追踪点云已叠加: {len(all_pts)} 点")

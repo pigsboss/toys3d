@@ -1468,6 +1468,34 @@ def main():
              "用于日后与 AMR 最细层 R_target_estimate 比对。",
     )
     parser.add_argument(
+        "--gwn-loop-signal",
+        action="store_true",
+        help="绘制 loop 上 GWN w(s) 与 |∇w|(s) 沿弧长的分布图"
+    )
+    parser.add_argument(
+        "--gwn-loop-trace",
+        action="store_true",
+        help="从 loop 顶点出发沿 ±∇w 追踪梯度线，绘制 w/|∇w| 剖面并在 3D 场景叠加"
+    )
+    parser.add_argument(
+        "--gwn-loop-trace-num",
+        type=int,
+        default=24,
+        help="梯度线追踪的 loop 顶点采样数（默认 24）"
+    )
+    parser.add_argument(
+        "--gwn-loop-trace-length",
+        type=float,
+        default=None,
+        help="梯度线追踪长度（默认 loop_median_edge * 40）"
+    )
+    parser.add_argument(
+        "--gwn-loop-trace-steps",
+        type=int,
+        default=100,
+        help="每条梯度线的采样步数（默认 100）"
+    )
+    parser.add_argument(
         "--print-camera-info",
         action="store_true",
         help="在可视化窗口关闭后输出窗口大小、摄像机位置/朝向等参数"
