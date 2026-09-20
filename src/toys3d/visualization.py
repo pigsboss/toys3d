@@ -3422,7 +3422,11 @@ def _gwn_loop_experiment(mesh, loop_vertices, args, scene,
         w_lo = float(w_loop.min())
         w_hi = float(w_loop.max())
         w_span = max(w_hi - w_lo, 1e-12)
-        edge_radius = max(med_edge * 0.1, 1e-6)
+        # 必须粗于 visualize_boundary_component 中的默认边界圆柱
+        # （其半径 = bounds_diag * 0.0005），否则彩色管会被包在里面看不见
+        _bounds = mesh.bounds
+        _diag = float(np.linalg.norm(_bounds[1] - _bounds[0]))
+        edge_radius = max(_diag * 0.0008, med_edge * 0.2, 1e-6)
         for i in range(n):
             j = (i + 1) % n
             t = float(np.clip((0.5 * (w_loop[i] + w_loop[j]) - w_lo) / w_span,
