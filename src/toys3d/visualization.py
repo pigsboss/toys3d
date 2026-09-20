@@ -3258,6 +3258,55 @@ def visualize_boundary_component(mesh, args):
         )
 
 
+def _sample_hole_interior_points(loop_pts, target_count):
+    """
+    在 loop 最佳拟合平面内、多边形内部均匀采样约 target_count 个点。
+
+    返回 (pts3d, (centroid, u, v))；退化时 pts3d 为 None。
+    """
+    loop_pts = np.asarray(loop_pts, dtype=np.float64)
+    centroid = loop_pts.mean(axis=0)
+    rel = loop_pts - centroid[None, :]
+    try:
+        _, _, vh = np.linalg.svd(rel, full_matrices=False)
+        u = vh[0].copy()
+        v = vh[1].copy()
+    except Exception:
+        u = np.array([1.0, 0.0, 0.0])
+        v = np.array([0.0, 1.0, 0.0])
+
+    poly2d = np.column_stack([rel @ u, rel @ v])
+    x = poly2d[:, 0]
+    y = poly2d[:, 1]
+    # shoelace 面积
+    area = 0.5 * float(np.abs(np.dot(x, np.roll(y, -1))
+                              - np.dot(y, np.roll(x, -1))))
+    if area < 1e-15:
+        return None, (centroid, u, v)
+
+    target = max(int(target_count), 4)
+    spacing = float(np.sqrt(area / target))
+    if spacing < 1e-12:
+        return None, (centroid, u, v)
+
+    xs = np.arange(x.min() + 0.5 * spacing, x.max(), spacing)
+    ys = np.arange(y.min() + 0.5 * spacing, y.max(), spacing)
+    if len(xs) == 0 or len(ys) == 0:
+        return None, (centroid, u, v)
+
+    GX, GY = np.meshgrid(xs, ys)
+    cand = np.column_stack([GX.ravel(), GY.ravel()])
+    inside = _points_in_polygon_2d(cand, poly2d)
+    pts2d = cand[inside]
+    if len(pts2d) == 0:
+        return None, (centroid, u, v)
+
+    pts3d = (centroid[None, :]
+             + pts2d[:, 0:1] * u[None, :]
+             + pts2d[:, 1:2] * v[None, :])
+    return pts3d, (centroid, u, v)
+
+
 def _gwn_loop_experiment(mesh, loop_vertices, args, scene,
                          boundary_type, boundary_id):
     """
@@ -3369,21 +3418,52 @@ def _gwn_loop_experiment(mesh, loop_vertices, args, scene,
         plt.close(fig)
         print(f"  信号图已保存: {out_path}")
 
-    # ---- Part 2: 梯度线追踪（按 n_trace 向量化） ----
+        # ---- 3D 叠加：loop 边按 w 值着色（jet：蓝=min，红=max） ----
+        w_lo = float(w_loop.min())
+        w_hi = float(w_loop.max())
+        w_span = max(w_hi - w_lo, 1e-12)
+        edge_radius = max(med_edge * 0.1, 1e-6)
+        for i in range(n):
+            j = (i + 1) % n
+            t = float(np.clip((0.5 * (w_loop[i] + w_loop[j]) - w_lo) / w_span,
+                              0.0, 1.0))
+            rr = np.clip(1.5 - np.abs(4.0 * t - 3.0), 0.0, 1.0)
+            gg = np.clip(1.5 - np.abs(4.0 * t - 2.0), 0.0, 1.0)
+            bb = np.clip(1.5 - np.abs(4.0 * t - 1.0), 0.0, 1.0)
+            seg = trimesh.creation.cylinder(
+                radius=edge_radius,
+                segment=[loop_pts[i], loop_pts[j]],
+                sections=4,
+            )
+            seg.visual.face_colors = np.array(
+                [rr * 255, gg * 255, bb * 255, 255], dtype=np.uint8)
+            scene.add_geometry(seg)
+        print(f"  loop 已按 w 值叠加着色: 蓝={w_lo:.4f} → 红={w_hi:.4f} "
+              f"(半径={edge_radius:.6f})")
+
+    # ---- Part 2: 梯度线追踪（孔洞内部采样，向量化） ----
     if getattr(args, "gwn_loop_trace", False):
-        print("\n=== 梯度线追踪 ===")
-        n_trace = min(getattr(args, "gwn_loop_trace_num", 24), n)
-        n_steps = getattr(args, "gwn_loop_trace_steps", 100)
+        print("\n=== 梯度线追踪（孔洞内部采样） ===")
+
+        sample_num = int(getattr(args, "gwn_loop_trace_sample_num", 64))
+        starts, _plane = _sample_hole_interior_points(loop_pts, sample_num)
+        if starts is None or len(starts) == 0:
+            print("  [WARN] 孔洞内部采样失败，回退为 loop 顶点采样")
+            n_fb = min(int(getattr(args, "gwn_loop_trace_num", 24)), n)
+            starts = loop_pts[np.linspace(0, n - 1, n_fb, dtype=int)].copy()
+        n_trace = len(starts)
+
+        n_steps = int(getattr(args, "gwn_loop_trace_steps", 400))
         trace_length = getattr(args, "gwn_loop_trace_length", None)
         if trace_length is None or trace_length <= 0:
             trace_length = med_edge * 40.0
+        step_arg = getattr(args, "gwn_loop_trace_step_size", None)
+        if step_arg is not None and step_arg > 0:
+            n_steps = max(int(np.ceil(trace_length / step_arg)), 8)
         step_size = trace_length / n_steps
 
-        trace_indices = np.linspace(0, n - 1, n_trace, dtype=int)
-        starts = loop_pts[trace_indices].copy()
-
-        print(f"  追踪 {n_trace} 个顶点, 每线 {n_steps} 步, "
-              f"步长={step_size:.4f}, 总长={trace_length:.4f}")
+        print(f"  孔洞内采样 {n_trace} 个点, 每线 {n_steps} 步, "
+              f"步长={step_size:.6f}, 总长={trace_length:.4f}")
 
         trace_data = {}
         for direction_name, sign in [("+", 1.0), ("-", -1.0)]:
@@ -3397,6 +3477,7 @@ def _gwn_loop_experiment(mesh, loop_vertices, args, scene,
             w_line[:, 0] = w0
             gmag_line[:, 0] = np.linalg.norm(grad, axis=1)
 
+            report_every = max(1, n_steps // 5)
             for step in range(n_steps):
                 gnorm = np.maximum(
                     np.linalg.norm(grad, axis=1, keepdims=True), 1e-15
@@ -3406,6 +3487,9 @@ def _gwn_loop_experiment(mesh, loop_vertices, args, scene,
                 w_s, grad = _eval_w_and_grad(pos)
                 w_line[:, step + 1] = w_s
                 gmag_line[:, step + 1] = np.linalg.norm(grad, axis=1)
+                if (step + 1) % report_every == 0:
+                    print(f"    [{direction_name}] {step + 1}/{n_steps} 步",
+                          flush=True)
 
             step_dists = np.linalg.norm(np.diff(path, axis=1), axis=2)
             dists = np.concatenate(
@@ -3422,18 +3506,17 @@ def _gwn_loop_experiment(mesh, loop_vertices, args, scene,
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
-        n_cols = 4
+        n_cols = 6 if n_trace > 16 else 4
         n_rows = (n_trace + n_cols - 1) // n_cols
         fig_w, axes_w = plt.subplots(n_rows, n_cols,
-                                     figsize=(4 * n_cols, 3 * n_rows),
+                                     figsize=(3 * n_cols, 2.4 * n_rows),
                                      squeeze=False)
         fig_g, axes_g = plt.subplots(n_rows, n_cols,
-                                     figsize=(4 * n_cols, 3 * n_rows),
+                                     figsize=(3 * n_cols, 2.4 * n_rows),
                                      squeeze=False)
 
         for ti in range(n_trace):
             row, col = ti // n_cols, ti % n_cols
-            vi = int(trace_indices[ti])
 
             _, wp, gp, dp = trace_data["+"]
             _, wn, gn, dn = trace_data["-"]
@@ -3442,14 +3525,14 @@ def _gwn_loop_experiment(mesh, loop_vertices, args, scene,
                                   linewidth=0.8)
             axes_w[row][col].plot(dn[ti], wn[ti], color='tab:red',
                                   linewidth=0.8)
-            axes_w[row][col].set_title(f'v{vi}', fontsize=8)
+            axes_w[row][col].set_title(f's{ti}', fontsize=8)
             axes_w[row][col].tick_params(labelsize=6)
 
             axes_g[row][col].plot(dp[ti], gp[ti], color='tab:blue',
                                   linewidth=0.8)
             axes_g[row][col].plot(dn[ti], gn[ti], color='tab:red',
                                   linewidth=0.8)
-            axes_g[row][col].set_title(f'v{vi}', fontsize=8)
+            axes_g[row][col].set_title(f's{ti}', fontsize=8)
             axes_g[row][col].tick_params(labelsize=6)
 
         for row in range(n_rows):
@@ -3459,14 +3542,15 @@ def _gwn_loop_experiment(mesh, loop_vertices, args, scene,
                     axes_w[row][col].set_visible(False)
                     axes_g[row][col].set_visible(False)
 
-        fig_w.suptitle('w along gradient lines (blue=+∇w, red=-∇w)',
-                       fontsize=12)
+        fig_w.suptitle('w along gradient lines from interior samples '
+                       '(blue=+∇w, red=-∇w)', fontsize=12)
         fig_w.tight_layout()
         out_w = output_dir / "gradient_trace_w.png"
         fig_w.savefig(out_w, dpi=120)
         plt.close(fig_w)
 
-        fig_g.suptitle('|∇w| along gradient lines', fontsize=12)
+        fig_g.suptitle('|∇w| along gradient lines from interior samples',
+                       fontsize=12)
         fig_g.tight_layout()
         out_g = output_dir / "gradient_trace_gmag.png"
         fig_g.savefig(out_g, dpi=120)

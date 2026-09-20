@@ -1481,7 +1481,7 @@ def main():
         "--gwn-loop-trace-num",
         type=int,
         default=24,
-        help="梯度线追踪的 loop 顶点采样数（默认 24）"
+        help="[回退用] 孔内采样失败时的 loop 顶点采样数（默认 24）"
     )
     parser.add_argument(
         "--gwn-loop-trace-length",
@@ -1492,8 +1492,22 @@ def main():
     parser.add_argument(
         "--gwn-loop-trace-steps",
         type=int,
-        default=100,
-        help="每条梯度线的采样步数（默认 100）"
+        default=400,
+        help="每条梯度线的采样步数（默认 400）"
+    )
+    parser.add_argument(
+        "--gwn-loop-trace-sample-num",
+        type=int,
+        default=64,
+        help="梯度线追踪在孔洞内部的采样点目标数（默认 64）。"
+             "在 loop 拟合平面内按均匀网格采样并保留多边形内点"
+    )
+    parser.add_argument(
+        "--gwn-loop-trace-step-size",
+        type=float,
+        default=None,
+        help="梯度线追踪绝对步长（可选）。设置后步数自动为 "
+             "ceil(trace_length/step_size)，覆盖 --gwn-loop-trace-steps"
     )
     parser.add_argument(
         "--print-camera-info",
