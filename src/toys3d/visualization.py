@@ -3329,12 +3329,15 @@ def make_gwn_fns(source_mesh, eps_grad):
     def grad_fn(pts):
         pts = np.asarray(pts, dtype=np.float64)
         n = len(pts)
-        eye = np.eye(3) * eps_grad
-        batch = np.vstack([pts + eye, pts - eye])          # (6N, 3)
+        eye = np.eye(3) * eps_grad                    # (3,3)
+        # 构造 (3N,3)：先是所有点的 +x 偏移，再 +y，再 +z
+        tiled = np.tile(pts, (3, 1))                  # (3N,3)
+        offs = np.repeat(eye, n, axis=0)              # (3N,3)
+        batch = np.vstack([tiled + offs, tiled - offs])  # (6N,3)
         w = w_fn(batch)
         wp = w[:3 * n].reshape(3, n)
         wm = w[3 * n:].reshape(3, n)
-        return ((wp - wm) / (2.0 * eps_grad)).T            # (N, 3)
+        return ((wp - wm) / (2.0 * eps_grad)).T       # (N,3)
 
     return w_fn, grad_fn
 
