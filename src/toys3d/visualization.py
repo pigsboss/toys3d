@@ -3227,8 +3227,6 @@ def visualize_boundary_component(mesh, args):
         if not loop_for_patch or len(loop_for_patch) < 3:
             print("  [GWN-PATCH] 无可用 loop，跳过补片生长")
         else:
-            from .gwnpatch import grow_patch_md, global_md_refine
-
             # GWN 计算源（与 _gwn_loop_experiment 同规则）
             patch_source_mesh = None
             gwn_component_ply = getattr(args, "gwn_component_ply", None)
@@ -3316,6 +3314,496 @@ def visualize_boundary_component(mesh, args):
             args,
             scene_translation=(-camera_center if camera_center is not None else None),
         )
+
+
+# ===========================================================================
+# GWN 梯度线 + MD 力平衡的孔洞补片生长（原 gwnpatch 模块，内联于此）
+# ===========================================================================
+
+def make_gwn_fns(source_mesh, eps_grad):
+    """返回 (w_fn, grad_fn)，均支持 (N,3) 批量输入。"""
+    def w_fn(pts):
+        return compute_gwn_on_grid(
+            source_mesh, np.asarray(pts, dtype=np.float64), progress=False)
+
+    def grad_fn(pts):
+        pts = np.asarray(pts, dtype=np.float64)
+        n = len(pts)
+        eye = np.eye(3) * eps_grad
+        batch = np.vstack([pts + eye, pts - eye])          # (6N, 3)
+        w = w_fn(batch)
+        wp = w[:3 * n].reshape(3, n)
+        wm = w[3 * n:].reshape(3, n)
+        return ((wp - wm) / (2.0 * eps_grad)).T            # (N, 3)
+
+    return w_fn, grad_fn
+
+
+class GradientLineBatch:
+    """
+    n_lines 条双向 GWN 梯度线，每方向统一 n_steps 步。
+
+    每条线的有效序列按"负方向最远端 → 采样点 → 正方向最远端"存储，
+    采样点对应的归一化弧长记录在 s_start。
+
+    数组:
+        points : (n_lines, 2*n_steps+1, 3)
+        w_vals : (n_lines, 2*n_steps+1)
+        n_valid: (n_lines,)   有效点数（某方向提前终止时 < 2*n_steps+1）
+        lengths: (n_lines,)   实际总弧长
+        s_start: (n_lines,)   采样点的归一化弧长（MD 的初始参数）
+    """
+
+    def __init__(self, n_lines, n_steps):
+        self.n_lines = n_lines
+        self.n_steps = n_steps
+        cap = 2 * n_steps + 1
+        self.points = np.zeros((n_lines, cap, 3))
+        self.w_vals = np.zeros((n_lines, cap))
+        self.n_valid = np.zeros(n_lines, dtype=np.int64)
+        self.lengths = np.zeros(n_lines)
+        self.s_start = np.full(n_lines, 0.5)
+
+    def set_line(self, idx, neg_pts, neg_w, start_pt, start_w,
+                 pos_pts, pos_w):
+        seq_pts = np.vstack([neg_pts, start_pt[None, :], pos_pts])
+        seq_w = np.concatenate([neg_w, [start_w], pos_w])
+        m = len(seq_pts)
+        self.points[idx, :m] = seq_pts
+        self.w_vals[idx, :m] = seq_w
+        self.n_valid[idx] = m
+        if m > 1:
+            seg = np.linalg.norm(np.diff(seq_pts, axis=0), axis=1)
+            t_cum = np.concatenate([[0.0], np.cumsum(seg)])
+            self.lengths[idx] = t_cum[-1]
+            s0 = t_cum[len(neg_pts)]
+            self.s_start[idx] = s0 / max(t_cum[-1], 1e-30)
+        else:
+            self.lengths[idx] = 0.0
+            self.s_start[idx] = 0.0
+
+    def query(self, idx, s):
+        """s ∈ [0,1] → (point, w, tangent)"""
+        m = int(self.n_valid[idx])
+        if m == 0:
+            return np.zeros(3), 0.0, np.array([1.0, 0.0, 0.0])
+        pts = self.points[idx, :m]
+        wvs = self.w_vals[idx, :m]
+        if m == 1 or self.lengths[idx] < 1e-15:
+            return pts[0].copy(), float(wvs[0]), np.array([1.0, 0.0, 0.0])
+
+        seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+        t_cum = np.concatenate([[0.0], np.cumsum(seg)])
+        t_target = float(np.clip(s, 0.0, 1.0)) * t_cum[-1]
+
+        j = int(np.clip(np.searchsorted(t_cum, t_target), 1, m - 1))
+        t0, t1 = t_cum[j - 1], t_cum[j]
+        a = (t_target - t0) / max(t1 - t0, 1e-30)
+        point = (1 - a) * pts[j - 1] + a * pts[j]
+        w = float((1 - a) * wvs[j - 1] + a * wvs[j])
+        tangent = pts[j] - pts[j - 1]
+        tangent = tangent / max(np.linalg.norm(tangent), 1e-30)
+        return point, w, tangent
+
+    def batch_query(self, s_array):
+        """返回 (points (n,3), w (n,), tangents (n,3))"""
+        n = len(s_array)
+        pts = np.zeros((n, 3))
+        ws = np.zeros(n)
+        tans = np.zeros((n, 3))
+        for i in range(n):
+            p, w, t = self.query(i, s_array[i])
+            pts[i], ws[i], tans[i] = p, w, t
+        return pts, ws, tans
+
+
+def outer_points_from_mesh(mesh, loop_vertices):
+    """第一层：loop 顶点关联面片中非 loop 顶点的坐标列表。"""
+    loop_set = set(int(v) for v in loop_vertices)
+    result = []
+    for v in loop_vertices:
+        pts = []
+        for f in mesh.vertex_faces[int(v)]:
+            if f < 0:
+                break
+            for u in mesh.faces[f]:
+                if int(u) not in loop_set:
+                    pts.append(mesh.vertices[int(u)])
+        result.append(np.array(pts) if pts else None)
+    return result
+
+
+def compute_inner_directions(pts, outer_pts_list, grad_hats, centroid=None):
+    """
+    内侧方向 = -(外侧方向投影到 ⊥∇w 平面)，单位化。
+    退化时回退到指向质心的方向（同样投影）。
+    """
+    n = len(pts)
+    if centroid is None:
+        centroid = pts.mean(axis=0)
+    inner = np.zeros((n, 3))
+    for i in range(n):
+        g = grad_hats[i]
+        op = outer_pts_list[i]
+        if op is None or len(op) == 0:
+            d = centroid - pts[i]
+        else:
+            d = pts[i] - np.mean(op, axis=0)     # 外侧的反方向
+        d = d - np.dot(d, g) * g                  # 投影到采样平面
+        nn = np.linalg.norm(d)
+        if nn < 1e-12:
+            ref = np.array([1.0, 0, 0]) if abs(g[0]) < 0.9 \
+                else np.array([0, 1.0, 0])
+            d = np.cross(g, ref)
+            nn = np.linalg.norm(d)
+        inner[i] = d / max(nn, 1e-30)
+    return inner
+
+
+def compute_local_deltas(loop_pts, neighbor_range=3, alpha=3.0,
+                         curvature_damping=True, min_ratio=0.5):
+    """局部边长自适应偏移量，高曲率区衰减。"""
+    n = len(loop_pts)
+    edges = np.linalg.norm(np.roll(loop_pts, -1, axis=0) - loop_pts, axis=1)
+    deltas = np.zeros(n)
+    for i in range(n):
+        local = edges[[(i + k) % n
+                       for k in range(-neighbor_range, neighbor_range)]]
+        med = float(np.median(local))
+        d = alpha * med
+        if curvature_damping:
+            v1 = loop_pts[(i - 1) % n] - loop_pts[i]
+            v2 = loop_pts[(i + 1) % n] - loop_pts[i]
+            cos_a = np.dot(v1, v2) / max(
+                np.linalg.norm(v1) * np.linalg.norm(v2), 1e-30)
+            ext_angle = np.pi - np.arccos(np.clip(cos_a, -1.0, 1.0))
+            if ext_angle > np.pi / 3:
+                d *= 0.7
+        deltas[i] = max(d, min_ratio * med)
+    return deltas
+
+
+def trace_gradient_lines_batch(samples, w_fn, grad_fn, step_size, n_steps,
+                               min_grad=1e-12, verbose=False):
+    """所有线同步逐方向追踪，alive 掩码处理提前终止。"""
+    n = len(samples)
+    batch = GradientLineBatch(n, n_steps)
+    results = {}
+
+    for sign in (-1.0, 1.0):
+        pos = np.asarray(samples, dtype=np.float64).copy()
+        paths = np.zeros((n, n_steps, 3))
+        ws = np.zeros((n, n_steps))
+        done = np.zeros(n, dtype=np.int64)
+        alive = np.ones(n, dtype=bool)
+        for step in range(n_steps):
+            idxs = np.where(alive)[0]
+            if len(idxs) == 0:
+                break
+            g = grad_fn(pos[idxs])
+            gn = np.linalg.norm(g, axis=1)
+            good = gn > min_grad
+            if not np.all(good):
+                alive[idxs[~good]] = False
+                idxs, g, gn = idxs[good], g[good], gn[good]
+            if len(idxs) == 0:
+                continue
+            pos[idxs] += sign * step_size * g / gn[:, None]
+            paths[idxs, step] = pos[idxs]
+            ws[idxs, step] = w_fn(pos[idxs])
+            done[idxs] = step + 1
+        results[sign] = (paths, ws, done)
+        if verbose:
+            print(f"    追踪 [{sign:+.0f}] 完成, "
+                  f"存活 {int(alive.sum())}/{n}", flush=True)
+
+    w_start = w_fn(samples)
+    neg_paths, neg_ws, neg_done = results[-1.0]
+    pos_paths, pos_ws, pos_done = results[1.0]
+    for i in range(n):
+        dn, dp = int(neg_done[i]), int(pos_done[i])
+        batch.set_line(
+            i,
+            neg_paths[i, :dn][::-1], neg_ws[i, :dn][::-1],
+            samples[i], float(w_start[i]),
+            pos_paths[i, :dp], pos_ws[i, :dp],
+        )
+    return batch
+
+
+def md_relax_layer(batch, s_init, lj_epsilon=1.0, sigma=None,
+                   n_iter=200, tol_dist=None, verbose=True):
+    """
+    单层 MD 弛豫（纯 LJ，运动约束在梯度线上）。
+    s_init: (n,) 初始归一化弧长（通常传 batch.s_start）
+    返回:   (n,) 弛豫后的归一化弧长
+    """
+    from scipy.spatial import cKDTree
+
+    n = batch.n_lines
+    s = np.clip(np.asarray(s_init, dtype=np.float64), 0.0, 1.0)
+    lengths = np.maximum(batch.lengths, 1e-12)
+
+    pos, _, _ = batch.batch_query(s)
+    if sigma is None:
+        tree = cKDTree(pos)
+        d, _ = tree.query(pos, k=2)
+        sigma = 0.8 * float(np.median(d[:, 1]))
+    if tol_dist is None:
+        tol_dist = 1e-4 * sigma
+
+    dt = 0.05 * sigma
+    if verbose:
+        print(f"  [MD-layer] n={n}, sigma={sigma:.6f}, tol={tol_dist:.2e}",
+              flush=True)
+
+    for it in range(n_iter):
+        pos, _, tangents = batch.batch_query(s)
+        tree = cKDTree(pos)
+        pairs = tree.query_pairs(2.5 * sigma, output_type='ndarray')
+
+        F = np.zeros(n)
+        if len(pairs) > 0:
+            ii, jj = pairs[:, 0], pairs[:, 1]
+            rv = pos[ii] - pos[jj]
+            r = np.maximum(np.linalg.norm(rv, axis=1), 0.3 * sigma)
+            sr = sigma / r
+            fmag = 24.0 * lj_epsilon * (2.0 * sr**12 - sr**6) / r
+            fv = fmag[:, None] * rv / r[:, None]
+            np.add.at(F, ii, np.sum(fv * tangents[ii], axis=1))
+            np.add.at(F, jj, np.sum(-fv * tangents[jj], axis=1))
+
+        dx = dt * F
+        max_dx = float(np.max(np.abs(dx))) if n else 0.0
+        scale = min(1.0, 0.1 * sigma / max_dx) if max_dx > 0 else 1.0
+        s = np.clip(s + (dx * scale) / lengths, 0.0, 1.0)
+
+        if verbose and (it + 1) % 50 == 0:
+            print(f"    iter {it+1}: max|dx|={max_dx * scale:.3e}",
+                  flush=True)
+        if max_dx * scale < tol_dist:
+            if verbose:
+                print(f"  [MD-layer] 收敛于 iter {it+1}", flush=True)
+            break
+    return s
+
+
+def fuse_closed_loop_vertices(pts, threshold):
+    """保序融合：空间距离 < threshold 的相邻（沿闭链序）顶点合并为均值。"""
+    pts = [p.copy() for p in pts]
+    while len(pts) > 3:
+        m = len(pts)
+        merged = False
+        for k in range(m):
+            k2 = (k + 1) % m
+            if np.linalg.norm(pts[k] - pts[k2]) < threshold:
+                pts[k] = 0.5 * (pts[k] + pts[k2])
+                del pts[k2]
+                merged = True
+                break
+        if not merged:
+            break
+    return np.array(pts)
+
+
+def stitch_contours(a, b):
+    """
+    缝合两个同向绕行的有序闭链（顶点数可不同）。
+    双指针贪心，每步选较短的前进对角线。
+
+    返回:
+      faces  : (F,3) 相对于 np.vstack([a, b]) 的索引
+      b_to_a : list[nb]，每个 b 顶点连接的 a 顶点索引集合
+    """
+    na, nb = len(a), len(b)
+    D = np.linalg.norm(a[:, None, :] - b[None, :, :], axis=2)
+    i0, j0 = np.unravel_index(int(np.argmin(D)), D.shape)
+
+    def A(i):
+        return (i + i0) % na
+
+    def B(j):
+        return na + (j + j0) % nb
+
+    faces = []
+    b_to_a = [set() for _ in range(nb)]
+    ia = ib = 0
+    while ia < na or ib < nb:
+        can_a, can_b = ia < na, ib < nb
+        if can_a and can_b:
+            da = np.linalg.norm(a[(ia + 1) % na] - b[ib % nb])
+            db = np.linalg.norm(a[ia % na] - b[(ib + 1) % nb])
+            adv_a = da <= db
+        else:
+            adv_a = can_a
+        if adv_a:
+            faces.append((A(ia), A(ia + 1), B(ib)))
+            b_to_a[(ib + j0) % nb] |= {A(ia), A(ia + 1)}
+            ia += 1
+        else:
+            faces.append((A(ia), B(ib), B(ib + 1)))
+            b_to_a[(ib + j0) % nb].add(A(ia))
+            b_to_a[(ib + 1 + j0) % nb].add(A(ia))
+            ib += 1
+    return np.array(faces, dtype=np.int64), b_to_a
+
+
+def grow_patch_md(mesh, loop_vertices, source_mesh=None,
+                  alpha=3.0, neighbor_range=3,
+                  n_steps=200, step_size=None,
+                  lj_epsilon=1.0, md_n_iter=200,
+                  fuse_ratio=0.3, cap_diameter_factor=4.0,
+                  max_layers=50, verbose=True):
+    """
+    逐层生长补片。
+
+    返回 dict: vertices, faces, n_layers, layer_sizes, success
+    """
+    loop_vertices = [int(v) for v in loop_vertices]
+    if source_mesh is None:
+        source_mesh = mesh
+
+    cur = np.asarray(mesh.vertices[loop_vertices], dtype=np.float64)
+    med_edge = float(np.median(np.linalg.norm(
+        np.roll(cur, -1, axis=0) - cur, axis=1)))
+    if step_size is None:
+        step_size = 0.1 * med_edge
+    eps_grad = 0.1 * step_size
+
+    w_fn, grad_fn = make_gwn_fns(source_mesh, eps_grad)
+
+    outer = outer_points_from_mesh(mesh, loop_vertices)
+
+    layers = [cur]
+    all_faces = []
+    layer_offsets = [0]
+
+    for layer_idx in range(max_layers):
+        n = len(cur)
+        if verbose:
+            print(f"\n=== 层 {layer_idx} → {layer_idx + 1}: "
+                  f"当前顶点 {n} ===", flush=True)
+
+        # ①② 梯度 & 内侧方向
+        grads = grad_fn(cur)
+        grad_hats = grads / np.maximum(
+            np.linalg.norm(grads, axis=1, keepdims=True), 1e-30)
+        inner = compute_inner_directions(cur, outer, grad_hats)
+
+        # ③ 采样点
+        deltas = compute_local_deltas(cur, neighbor_range=neighbor_range,
+                                      alpha=alpha)
+        samples = cur + deltas[:, None] * inner
+
+        # ④ 追踪
+        if verbose:
+            print(f"  追踪梯度线: {n} 条 × 2 方向 × {n_steps} 步",
+                  flush=True)
+        batch = trace_gradient_lines_batch(
+            samples, w_fn, grad_fn, step_size, n_steps, verbose=verbose)
+
+        # ⑤ 单层 MD
+        s_opt = md_relax_layer(batch, batch.s_start,
+                               lj_epsilon=lj_epsilon, n_iter=md_n_iter,
+                               verbose=verbose)
+        new_pts, _, _ = batch.batch_query(s_opt)
+
+        # ⑥ 融合
+        new_edges = np.linalg.norm(
+            np.roll(new_pts, -1, axis=0) - new_pts, axis=1)
+        fuse_th = fuse_ratio * float(np.median(new_edges))
+        new_pts = fuse_closed_loop_vertices(new_pts, fuse_th)
+        if verbose:
+            print(f"  融合: {n} → {len(new_pts)} 顶点 "
+                  f"(阈值={fuse_th:.6f})", flush=True)
+
+        # ⑦ 收拢判定
+        diameter = float(np.linalg.norm(
+            new_pts.max(axis=0) - new_pts.min(axis=0)))
+        if len(new_pts) <= 3 or diameter < cap_diameter_factor * med_edge:
+            offset = layer_offsets[-1]
+            center = cur.mean(axis=0)
+            m = len(cur)
+            for k in range(m):
+                all_faces.append((offset + k,
+                                  offset + (k + 1) % m,
+                                  offset + m))
+            layers.append(center[None, :])
+            if verbose:
+                print(f"  孔洞收拢（直径={diameter:.4f}），扇形封口",
+                      flush=True)
+            break
+
+        # 缝合 cur ↔ new_pts
+        off_cur = layer_offsets[-1]
+        off_new = off_cur + len(cur)
+        faces, b_to_a = stitch_contours(cur, new_pts)
+        faces_global = np.where(faces < len(cur),
+                                faces + off_cur,
+                                faces - len(cur) + off_new)
+        all_faces.extend(faces_global.tolist())
+
+        # 下一层的外侧点 = 与之相连的 cur 层顶点
+        outer = [np.array([cur[j] for j in sorted(ids)]) if ids else None
+                 for ids in b_to_a]
+
+        layers.append(new_pts)
+        layer_offsets.append(off_new)
+        cur = new_pts
+    else:
+        if verbose:
+            print(f"  [WARN] 达到最大层数 {max_layers}，未收拢", flush=True)
+
+    vertices = np.vstack(layers)
+    faces = np.array(all_faces, dtype=np.int64)
+    return {
+        "vertices": vertices,
+        "faces": faces,
+        "n_layers": len(layers),
+        "layer_sizes": [len(l) for l in layers],
+        "success": len(faces) > 0,
+    }
+
+
+def global_md_refine(vertices, faces, n_fixed, lj_epsilon=1.0,
+                     sigma=None, n_iter=100, dt=0.05, verbose=True):
+    """
+    全局 MD 精修：前 n_fixed 个顶点（原始 loop）固定，其余自由。
+    邻居 = 三角化边集。无梯度线约束。
+    """
+    edges = set()
+    for f in faces:
+        for u, v in ((f[0], f[1]), (f[1], f[2]), (f[2], f[0])):
+            edges.add((min(int(u), int(v)), max(int(u), int(v))))
+    edges = np.array(sorted(edges), dtype=np.int64)
+
+    pos = np.asarray(vertices, dtype=np.float64).copy()
+    if sigma is None:
+        el = np.linalg.norm(pos[edges[:, 0]] - pos[edges[:, 1]], axis=1)
+        sigma = float(np.median(el)) / 1.12
+
+    if verbose:
+        print(f"\n[MD-global] {len(pos)} 顶点, {len(edges)} 边, "
+              f"sigma={sigma:.6f}", flush=True)
+
+    for it in range(n_iter):
+        rv = pos[edges[:, 0]] - pos[edges[:, 1]]
+        r = np.maximum(np.linalg.norm(rv, axis=1), 0.3 * sigma)
+        sr = sigma / r
+        fmag = 24.0 * lj_epsilon * (2.0 * sr**12 - sr**6) / r
+        fv = fmag[:, None] * rv / r[:, None]
+        F = np.zeros_like(pos)
+        np.add.at(F, edges[:, 0], fv)
+        np.add.at(F, edges[:, 1], -fv)
+        F[:n_fixed] = 0.0
+
+        dx = dt * F
+        max_dx = float(np.max(np.linalg.norm(dx, axis=1)))
+        scale = min(1.0, 0.1 * sigma / max_dx) if max_dx > 0 else 1.0
+        pos += dx * scale
+        if verbose and (it + 1) % 50 == 0:
+            print(f"  iter {it+1}: max|dx|={max_dx * scale:.3e}", flush=True)
+    return pos
 
 
 def _sample_hole_interior_points(loop_pts, target_count):
