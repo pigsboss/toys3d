@@ -3220,6 +3220,66 @@ def visualize_boundary_component(mesh, args):
                 effective_boundary_type, boundary_id,
             )
 
+    # ---- GWN MD 补片生长 ----
+    if getattr(args, "gwn_patch_md", False):
+        loop_for_patch = (comp.get("healthy_hole_vertex_indices")
+                          or comp.get("vertices") or [])
+        if not loop_for_patch or len(loop_for_patch) < 3:
+            print("  [GWN-PATCH] 无可用 loop，跳过补片生长")
+        else:
+            from .gwnpatch import grow_patch_md, global_md_refine
+
+            # GWN 计算源（与 _gwn_loop_experiment 同规则）
+            patch_source_mesh = None
+            gwn_component_ply = getattr(args, "gwn_component_ply", None)
+            if gwn_component_ply:
+                cpath = Path(gwn_component_ply)
+                if cpath.exists():
+                    try:
+                        patch_source_mesh = trimesh.load(
+                            str(cpath), force="mesh", process=False)
+                        if not isinstance(patch_source_mesh,
+                                          trimesh.Trimesh):
+                            patch_source_mesh = \
+                                patch_source_mesh.dump(concatenate=True)
+                    except Exception as e:
+                        print(f"  [GWN-PATCH] 组件 PLY 加载失败: {e}")
+
+            print("\n=== GWN MD 补片生长 ===")
+            result = grow_patch_md(
+                mesh, loop_for_patch,
+                source_mesh=patch_source_mesh,
+                alpha=getattr(args, "gwn_patch_md_alpha", 3.0),
+                n_steps=getattr(args, "gwn_patch_md_steps", 200),
+                lj_epsilon=getattr(args, "gwn_patch_md_epsilon", 1.0),
+                md_n_iter=getattr(args, "gwn_patch_md_iter", 200),
+                fuse_ratio=getattr(args, "gwn_patch_md_fuse_ratio", 0.3),
+                max_layers=getattr(args, "gwn_patch_md_max_layers", 50),
+                verbose=True,
+            )
+            if result["success"]:
+                patch = trimesh.Trimesh(result["vertices"],
+                                        result["faces"], process=False)
+                print(f"  补片生成: {len(patch.vertices)} 顶点, "
+                      f"{len(patch.faces)} 面, {result['n_layers']} 层")
+
+                if getattr(args, "gwn_patch_md_refine", False):
+                    n_fixed = len(loop_for_patch)
+                    patch.vertices[:] = global_md_refine(
+                        patch.vertices, patch.faces, n_fixed,
+                        n_iter=getattr(args, "gwn_patch_md_refine_iter",
+                                       100),
+                    )
+                    print("  全局 MD 精修完成")
+
+                patch.visual.face_colors = [255, 215, 0, 235]
+                if args.double_sided:
+                    patch = make_double_sided(patch)
+                scene.add_geometry(patch)
+                print("  [GWN-PATCH] 补片已叠加到场景")
+            else:
+                print("  [GWN-PATCH] 补片生成失败")
+
     if getattr(args, "debug_scene", False):
         print_scene_debug_info(scene, title="Boundary Component Scene Debug Info")
 

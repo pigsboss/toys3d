@@ -1510,6 +1510,58 @@ def main():
              "ceil(trace_length/step_size)，覆盖 --gwn-loop-trace-steps"
     )
     parser.add_argument(
+        "--gwn-patch-md",
+        action="store_true",
+        help="基于 GWN 梯度线 + MD 力平衡的孔洞补片生长"
+    )
+    parser.add_argument(
+        "--gwn-patch-md-alpha",
+        type=float,
+        default=3.0,
+        help="初始采样点侧向偏移量 = alpha × 局部中位边长（默认 3.0）"
+    )
+    parser.add_argument(
+        "--gwn-patch-md-steps",
+        type=int,
+        default=200,
+        help="梯度线每方向追踪步数（默认 200）"
+    )
+    parser.add_argument(
+        "--gwn-patch-md-epsilon",
+        type=float,
+        default=1.0,
+        help="LJ 势强度（默认 1.0）"
+    )
+    parser.add_argument(
+        "--gwn-patch-md-iter",
+        type=int,
+        default=200,
+        help="单层 MD 最大迭代数（默认 200）"
+    )
+    parser.add_argument(
+        "--gwn-patch-md-fuse-ratio",
+        type=float,
+        default=0.3,
+        help="顶点融合阈值 = ratio × 层内中位边长（默认 0.3）"
+    )
+    parser.add_argument(
+        "--gwn-patch-md-max-layers",
+        type=int,
+        default=50,
+        help="最大生长层数（默认 50）"
+    )
+    parser.add_argument(
+        "--gwn-patch-md-refine",
+        action="store_true",
+        help="补片生成后进行全局 MD 精修（内部顶点自由移动）"
+    )
+    parser.add_argument(
+        "--gwn-patch-md-refine-iter",
+        type=int,
+        default=100,
+        help="全局 MD 精修迭代数（默认 100）"
+    )
+    parser.add_argument(
         "--print-camera-info",
         action="store_true",
         help="在可视化窗口关闭后输出窗口大小、摄像机位置/朝向等参数"
