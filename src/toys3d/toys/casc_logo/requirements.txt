@@ -1,0 +1,4 @@
+# No Python package dependencies: casc_logo_redraw.py uses the standard library only.
+# Optional external CLIs (not pip packages):
+#   rsvg-convert   -> raster PNG previews
+#   libreoffice    -> EMF export (--emit-emf)

@@ -1,0 +1,55 @@
+{
+  "version": 2,
+  "canvas": {
+    "width": 1004,
+    "height": 900
+  },
+  "points": {
+    "A": [501.0, 36.0],
+    "N": [500.0, 278.0],
+    "Q": [500.0, 412.0],
+    "L": [244.0, 680.0],
+    "R": [762.0, 680.0]
+  },
+  "rings": {
+    "center": [501.5, 414.0],
+    "radii": [407.0, 391.0, 361.0, 350.0, 324.0],
+    "widths": [8.0, 3.5, 3.0, 2.5, 2.5],
+    "colors": ["#0B3F86", "#2D6CA8", "#4F86B8", "#6B9AC5", "#4F86B8"]
+  },
+  "faces": [
+    {"polygon": ["A", "Q", "L"], "gradient": "gradOuterL", "white_opacity": 0.50},
+    {"polygon": ["A", "Q", "R"], "gradient": "gradOuterR", "white_opacity": 0.70},
+    {"polygon": ["N", "Q", "L"], "gradient": "gradInnerL", "white_opacity": 0.85},
+    {"polygon": ["N", "Q", "R"], "gradient": "gradInnerR", "white_opacity": 0.85}
+  ],
+  "gradients": {
+    "gradOuterL": {
+      "x1": 240.82, "y1": 687.341, "x2": 504.18, "y2": 28.659,
+      "stops": ["#FFF6FF", "#84A1D1", "#064DA2"],
+      "fit_rgb_rmse": 5.18
+    },
+    "gradOuterR": {
+      "x1": 497.76, "y1": 28.686, "x2": 765.24, "y2": 687.314,
+      "stops": ["#EEE9F8", "#5583BF", "#001D85"],
+      "fit_rgb_rmse": 10.21
+    },
+    "gradInnerL": {
+      "x1": 504.682, "y1": 271.513, "x2": 239.318, "y2": 686.487,
+      "stops": ["#FFFFFF", "#678DC7", "#000980"],
+      "fit_rgb_rmse": 7.36
+    },
+    "gradInnerR": {
+      "x1": 766.702, "y1": 686.473, "x2": 495.298, "y2": 271.527,
+      "stops": ["#D7D4F3", "#5984C3", "#003593"],
+      "fit_rgb_rmse": 8.75
+    }
+  },
+  "dark_background": "#0F233E",
+  "notes": [
+    "Geometry-only emblem: 5 concentric rings + 4 triangular faces.",
+    "No CASC letters and no English wordmark are rendered or shipped (v2).",
+    "Gradient stops were fitted offline once against a reference bitmap and are frozen here,",
+    "so the generator needs no reference image at runtime."
+  ]
+}
