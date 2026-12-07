@@ -3,3 +3,7 @@
 *.stl
 *.3mf
 .aider*
+
+# generated satellite toy outputs (regenerate with build_satellites.py)
+src/toys3d/toys/satellites/out/*.blend
+src/toys3d/toys/satellites/out/*.blend1

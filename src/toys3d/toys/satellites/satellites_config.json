@@ -1,0 +1,301 @@
+{
+  "version": 1,
+  "unit": "m",
+  "frame": "+Z = nadir (Earth-facing); +X = solar wing axis for optical/hyperspectral, +Y for SAR; GEO wings along ±Y",
+  "notes": "Visual engineering proxy, NOT CAD/contract data. Change dimensions here; the builder reads this file.",
+  "palette": {
+    "body": "kapton",
+    "reflector": "mli_white",
+    "gold": "mli_gold",
+    "structure": "silver",
+    "dark": "dark",
+    "glass": "glass",
+    "radiator": "radiator",
+    "radiator_white": "radiator_white",
+    "solar": "solar",
+    "sar": "sar",
+    "mli_black": "mli_black",
+    "mli_white": "mli_white",
+    "gold_tape": "gold_tape"
+  },
+  "render": {
+    "engine": "BLENDER_EEVEE",
+    "resolution": [
+      960,
+      720
+    ],
+    "samples": 32,
+    "format": "JPEG",
+    "quality": 90,
+    "views": [
+      "hero",
+      "front",
+      "side",
+      "top"
+    ]
+  },
+  "presets": {
+    "optical": {
+      "build": "optical",
+      "label": "OPTICAL / 光学详查",
+      "bus": {
+        "type": "hex",
+        "radius": 1.05,
+        "height": 2.3
+      },
+      "aperture": {
+        "radius": 0.56,
+        "height": 0.9
+      },
+      "wings": {
+        "axis": "x",
+        "count": 2,
+        "length": 3.8,
+        "width": 1.05,
+        "panels": 2,
+        "offset": 1.02,
+        "z": 0.18,
+        "tilt_deg": 0
+      },
+      "details": {
+        "sband_radius": 0.22,
+        "radiator_angles": [
+          90,
+          210,
+          330
+        ],
+        "thruster_positions": [
+          [
+            0.45,
+            0.0
+          ],
+          [
+            -0.3,
+            0.35
+          ],
+          [
+            -0.3,
+            -0.35
+          ]
+        ]
+      }
+    },
+    "sar": {
+      "build": "sar",
+      "label": "SAR / 全天候",
+      "bus": {
+        "size": [
+          1.9,
+          1.9,
+          2.7
+        ]
+      },
+      "array": {
+        "size": [
+          3.9,
+          2.6,
+          0.12
+        ],
+        "z": 1.95
+      },
+      "wings": {
+        "axis": "y",
+        "count": 2,
+        "length": 3.6,
+        "width": 1.15,
+        "panels": 2,
+        "offset": 0.97,
+        "z": 0.1,
+        "tilt_deg": 0
+      },
+      "details": {
+        "sband_radius": 0.24,
+        "thruster_positions": [
+          [
+            0.55,
+            0.0
+          ],
+          [
+            -0.35,
+            0.55
+          ],
+          [
+            -0.35,
+            -0.55
+          ]
+        ]
+      }
+    },
+    "hyperspectral": {
+      "build": "hyperspectral",
+      "label": "HYPERSPECTRAL / 高光谱",
+      "bus": {
+        "size": [
+          1.55,
+          1.45,
+          2.1
+        ]
+      },
+      "telescope": {
+        "radius": 0.34,
+        "length": 0.95,
+        "base_z": 1.48,
+        "offset_y": 0.34
+      },
+      "wings": {
+        "axis": "x",
+        "count": 2,
+        "length": 2.9,
+        "width": 0.95,
+        "panels": 2,
+        "offset": 0.79,
+        "z": 0.0,
+        "tilt_deg": 0
+      },
+      "details": {
+        "sband_radius": 0.2,
+        "cryo_radiator": [
+          1.1,
+          1.35
+        ],
+        "thruster_positions": [
+          [
+            0.35,
+            0.0
+          ],
+          [
+            -0.25,
+            0.3
+          ],
+          [
+            -0.25,
+            -0.3
+          ]
+        ]
+      }
+    },
+    "geo": {
+      "build": "geo",
+      "label": "GEO COM / 高通量通信（中星26 参照）",
+      "bus": {
+        "size": [
+          2.2,
+          2.4,
+          3.0
+        ]
+      },
+      "antennas": {
+        "reflectors": [
+          {
+            "name": "L1",
+            "xy": [
+              -1.3,
+              -0.8
+            ],
+            "radius": 1.05,
+            "tilt": [
+              -14,
+              -20,
+              0
+            ]
+          },
+          {
+            "name": "L2",
+            "xy": [
+              1.3,
+              -0.8
+            ],
+            "radius": 1.05,
+            "tilt": [
+              14,
+              20,
+              0
+            ]
+          },
+          {
+            "name": "S1",
+            "xy": [
+              -1.15,
+              0.95
+            ],
+            "radius": 0.62,
+            "tilt": [
+              -10,
+              -30,
+              0
+            ]
+          },
+          {
+            "name": "S2",
+            "xy": [
+              1.15,
+              0.95
+            ],
+            "radius": 0.62,
+            "tilt": [
+              10,
+              30,
+              0
+            ]
+          }
+        ],
+        "feed_horns": [
+          [
+            -0.28,
+            -0.25
+          ],
+          [
+            0.0,
+            -0.25
+          ],
+          [
+            0.28,
+            -0.25
+          ],
+          [
+            -0.28,
+            0.1
+          ],
+          [
+            0.0,
+            0.1
+          ],
+          [
+            0.28,
+            0.1
+          ]
+        ]
+      },
+      "wings": {
+        "axis": "y",
+        "count": 2,
+        "length": 11.5,
+        "width": 2.0,
+        "panels": 5,
+        "offset": 1.22,
+        "z": 0.3,
+        "tilt_deg": 0
+      },
+      "details": {
+        "sk_thrusters": [
+          [
+            1.0,
+            1.0
+          ],
+          [
+            -1.0,
+            1.0
+          ],
+          [
+            1.0,
+            -1.0
+          ],
+          [
+            -1.0,
+            -1.0
+          ]
+        ]
+      }
+    }
+  }
+}
