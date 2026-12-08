@@ -1,0 +1,4 @@
+__pycache__/
+out/*.blend
+out/*.blend1
+out/*.stl
