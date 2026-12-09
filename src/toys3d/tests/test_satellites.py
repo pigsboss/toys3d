@@ -20,10 +20,10 @@ ROOT = Path(__file__).resolve().parents[3]  # repo root: .../toys3d
 TOY = ROOT / "src" / "toys3d" / "toys" / "satellites"
 CONFIG = TOY / "satellites_config.json"
 
-PRESETS = ["optical", "sar", "hyperspectral", "geo"]
+PRESETS = ["optical", "sar", "hyperspectral", "geo", "ir"]
 VIEWS = ["hero", "front", "side", "top"]
 # bodies of the three LEO remote-sensing types must use the gold Kapton MLI
-KAPTON_PRESETS = ["optical", "sar", "hyperspectral"]
+KAPTON_PRESETS = ["optical", "sar", "hyperspectral", "ir"]
 
 
 # --------------------------------------------------------------------- helpers
@@ -73,6 +73,18 @@ def test_config_palette_roles_resolve(config):
     for role, mat in palette.items():
         assert f'"{role}"' in backend, f"builder has no DEFAULT_PALETTE role {role!r}"
         assert f'MAT["{mat}"]' in backend, f"builder never creates material {mat!r}"
+
+
+def test_earth_pointing_requirements(config):
+    for name in PRESETS:
+        ep = config["presets"][name].get("earth_pointing")
+        assert ep and ep.get("axis") == "+Z", f"{name}: missing +Z Earth pointing"
+        assert ep.get("element"), f"{name}: missing pointing element"
+    # each generated GLB carries a visible NADIR +Z marker
+    for name in PRESETS:
+        gltf = read_glb_json(TOY / "out" / f"sat_{name}.glb")
+        names = [n.get("name", "") for n in gltf.get("nodes", [])]
+        assert "NADIR_ARROW_SHAFT" in names, f"{name}: missing NADIR marker"
 
 
 # --------------------------------------------------------------------- assets
@@ -151,6 +163,7 @@ def test_glb_bounding_boxes():
     assert 8.0 < spans["sar"] < 15.0, spans
     assert 6.0 < spans["hyperspectral"] < 12.0, spans
     assert 20.0 < spans["geo"] < 35.0, spans
+    assert 4.0 < spans["ir"] < 12.0, spans
 
 
 @pytest.mark.parametrize("name", PRESETS)
@@ -171,4 +184,5 @@ def test_lineup_and_contact_sheet():
 def test_input_assets_present():
     for name in PRESETS:
         assert (TOY / "assets" / "inputs" / f"sat_{name}.png").exists()
-        assert (TOY / "assets" / "trellis" / f"trellis_{name}_blockout.glb").exists()
+        if name != "ir":
+            assert (TOY / "assets" / "trellis" / f"trellis_{name}_blockout.glb").exists()

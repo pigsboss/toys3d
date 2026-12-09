@@ -1,6 +1,6 @@
-# Satellites — 四型卫星程序化建模（toys3d toy）
+# Satellites — 五型卫星程序化建模（toys3d toy）
 
-把「光学详查 / SAR 全天候 / 高光谱 / GEO 高通量通信」四类卫星做成**配置驱动、可复现**的
+把「光学详查 / SAR 全天候 / 高光谱 / GEO 高通量通信 / 商业热红外」五类卫星做成**配置驱动、可复现**的
 Blender 程序化模型生成器。每个模型由总线、载荷、太阳翼、天线、热控、推进等零件拼装而成，
 单位米、`+Z = 对地（nadir）`，无外部贴图依赖。
 
@@ -9,10 +9,24 @@ Blender 程序化模型生成器。每个模型由总线、载荷、太阳翼、
 > 这里保留可复现的**参数化重建**脚本、AI 块模参考与概念图输入。
 > 模型是**视觉工程 proxy，不是 CAD/合同数据**。
 
+## 对地指向（显式要求）
+
+所有模型在 `satellites_config.json` 的 `earth_pointing` 字段声明，并在 3D 场景/GLB 中加入青色 **NADIR +Z** 箭头与十字标记：
+
+| 类型 | 对地指向元件 | 要求 |
+|---|---|---|
+| optical | 光学镜头光轴（aperture boresight） | 必须指向 **+Z（nadir）** |
+| sar | SAR 平板相控阵法线（planar array normal） | 必须指向 **+Z（nadir）**；波束电扫 |
+| hyperspectral | 高光谱望远镜光轴（telescope boresight） | 必须指向 **+Z（nadir）** |
+| geo | 通信大天线主波束（reflector boresight） | 主波束 **+Z（nadir）**；允许小幅机械/电扫 |
+| ir | 红外望远镜/探测器光轴（IR aperture boresight） | 必须指向 **+Z（nadir）** |
+
+> 模型坐标约定：`+Z = 对地/nadir`，`+X` 为光学/高光谱/IR 太阳翼展开方向（SAR 为 ±Y）。
+
 
 > **三翼变体**：`../satellites_three_wing/`（六棱柱、侧面—底面棱铰链、三翼 +30°，两型光学/高光谱）。
 
-![四型接触表](out/contact_sheet.jpg)
+![五型接触表](out/contact_sheet.jpg)
 
 ## 快速运行
 
@@ -21,7 +35,7 @@ Blender 程序化模型生成器。每个模型由总线、载荷、太阳翼、
 ```bash
 cd src/toys3d/toys/satellites
 
-# 全量四型：模型 + 16 张视角渲染 + 三型 lineup（约 10 s）
+# 全量五型：模型 + 20 张视角渲染 + 三型 lineup
 /opt/blender-bin-5.3.0/blender -b -noaudio -P build_satellites.py -- --lineup
 
 # 单型、只出模型不渲染
@@ -38,7 +52,7 @@ cd src/toys3d/toys/satellites
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--preset` | `all` | `all` 或逗号组合：`optical,sar,hyperspectral,geo` |
+| `--preset` | `all` | `all` 或逗号组合：`optical,sar,hyperspectral,geo,ir` |
 | `--config` | `satellites_config.json` | 预设与调色板配置 |
 | `--out` | `./out` | 输出目录 |
 | `--no-render` | 关 | 跳过渲染（只出 GLB/STL/BLEND，约 2–4 s） |
@@ -79,7 +93,7 @@ cd src/toys3d/toys/satellites
 
 ```
 out/
-├── sat_optical.glb / sat_sar.glb / sat_hyperspectral.glb / sat_geo.glb   # Y-up、米制、材质内嵌
+├── sat_optical.glb / sat_sar.glb / sat_hyperspectral.glb / sat_geo.glb / sat_ir.glb   # Y-up、米制、材质内嵌
 ├── renders/final_<preset>_<view>.jpg    # hero / front / side / top
 ├── lineup_three.jpg                     # 三型 LEO 同场（--lineup）
 └── stl/sat_<preset>.stl                 # --export stl 时生成（.gitignore 已忽略 *.stl）
@@ -104,8 +118,17 @@ cd ~/Projects/toys3d
 pytest src/toys3d/tests/test_satellites.py -v
 ```
 
-测试校验：配置 schema、`out/` 下 4 个 GLB 的 glTF 结构（meshes/materials/nodes）与渲染图存在性。
+测试校验：配置 schema、`out/` 下 5 个 GLB 的 glTF 结构（meshes/materials/nodes）、对地指向标记与渲染图存在性。
 修改配置或重建后重跑测试即可。
+
+## 商业热红外（IR）模型
+
+`ir` preset 为 ~100–150 kg 级商业热红外 microsat 包络（HotSat-1 / FOREST-2 / constellr HiVE 公开资料参考）：
+
+- 紧凑箱式 bus，nadir-facing IR 望远镜/窗口、低温制冷机与侧向辐射器；
+- 2 翼太阳板，S 波段天线，星敏感器；
+- 参考指标：MWIR/TIR（3–5 µm / 8–12 µm），GSD 3.5–200 m，幅宽 4–410 km，质量 8–130 kg，功率 20–300 W；
+- 具体标定以任务/载荷实测为准，模型是视觉 proxy。
 
 ## 资产来源
 

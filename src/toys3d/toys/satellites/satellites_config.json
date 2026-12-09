@@ -78,6 +78,16 @@
             -0.35
           ]
         ]
+      },
+      "earth_pointing": {
+        "axis": "+Z",
+        "element": "aperture boresight",
+        "requirement": "光学镜头光轴必须指向 +Z（对地/nadir）；星下点成像",
+        "marker_offset": [
+          1.3,
+          0.0,
+          0.0
+        ]
       }
     },
     "sar": {
@@ -123,6 +133,16 @@
             -0.35,
             -0.55
           ]
+        ]
+      },
+      "earth_pointing": {
+        "axis": "+Z",
+        "element": "planar phased-array normal",
+        "requirement": "SAR 平板相控阵法线必须指向 +Z（对地/nadir）；波束可电扫",
+        "marker_offset": [
+          2.3,
+          0.0,
+          0.25
         ]
       }
     },
@@ -171,6 +191,16 @@
             -0.25,
             -0.3
           ]
+        ]
+      },
+      "earth_pointing": {
+        "axis": "+Z",
+        "element": "telescope boresight",
+        "requirement": "高光谱镜头/望远镜光轴必须指向 +Z（对地/nadir）",
+        "marker_offset": [
+          1.0,
+          0.0,
+          0.0
         ]
       }
     },
@@ -294,6 +324,73 @@
             -1.0,
             -1.0
           ]
+        ]
+      },
+      "earth_pointing": {
+        "axis": "+Z",
+        "element": "reflector boresight",
+        "requirement": "通信大天线主波束必须指向 +Z（对地/nadir）；允许小幅机械/电扫",
+        "marker_offset": [
+          1.55,
+          0.0,
+          0.9
+        ]
+      }
+    },
+    "ir": {
+      "build": "ir",
+      "label": "IR / 商业热红外（HotSat / FOREST 参考）",
+      "bus": {
+        "size": [
+          0.95,
+          0.9,
+          1.35
+        ]
+      },
+      "aperture": {
+        "radius": 0.28,
+        "height": 0.48
+      },
+      "wings": {
+        "axis": "x",
+        "count": 2,
+        "length": 2.25,
+        "width": 0.72,
+        "panels": 2,
+        "offset": 0.58,
+        "z": 0.05,
+        "tilt_deg": 0
+      },
+      "details": {
+        "sband_radius": 0.16,
+        "radiator_angles": [
+          90,
+          210,
+          330
+        ],
+        "thruster_positions": [
+          [
+            0.35,
+            0.0
+          ],
+          [
+            -0.22,
+            0.28
+          ],
+          [
+            -0.22,
+            -0.28
+          ]
+        ]
+      },
+      "earth_pointing": {
+        "axis": "+Z",
+        "element": "IR aperture boresight",
+        "requirement": "红外望远镜/探测器光轴必须指向 +Z（对地/nadir）；制冷机/辐射器在侧后方",
+        "marker_offset": [
+          0.75,
+          0.0,
+          0.0
         ]
       }
     }

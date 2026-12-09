@@ -195,6 +195,7 @@ def build_materials():
                                  (0.42, 0.45, 0.50), 7.0, 0.30, 0.34, 0.012)
     MAT["sar"] = patterned_pbr("SAR_Array", (0.115, 0.130, 0.150), (0.145, 0.160, 0.180),
                                (0.48, 0.50, 0.53), 11.0, 0.55, 0.38, 0.014)
+    MAT["nadir"] = principled("NADIR_Marker", (0.02, 0.85, 1.0), 0.0, 0.25)
 
 
 # ------------------------------------------------------------------ primitives
@@ -477,6 +478,51 @@ def build_hyperspectral(cfg):
     return root
 
 
+
+def build_ir(cfg):
+    """Compact commercial thermal-IR microsat: box bus + nadir IR telescope + cryo radiator + 2 wings.
+    Reference envelope: ~100–150 kg class, MWIR/TIR. +Z = nadir."""
+    bus = cfg.get("bus", {}); ap = cfg.get("aperture", {}); wg = cfg.get("wings", {})
+    det = cfg.get("details", {})
+    bx, by, bz = bus.get("size", (0.95, 0.90, 1.35))
+    ar = ap.get("radius", 0.28); ah = ap.get("height", 0.48)
+    root = new_sat("SAT_IR")
+    box("IR_BUS", (0, 0, 0), (bx, by, bz), M("body"), root, bevel=0.04)
+    for z in (-bz/2, bz/2):
+        box("IR_RAIL", (0, 0, z), (bx+0.04, by+0.04, 0.05), M("structure"), root, bevel=0.006)
+    box("IR_GOLD_BAND", (0, 0, 0.18), (bx+0.03, by+0.03, 0.28), M("gold"), root, bevel=0.01)
+    # nadir-facing IR telescope on +Z
+    z0 = bz/2
+    cyl("IR_BAFFLE", (0, 0, z0+0.20), ar+0.04, 0.40, M("body"), root, verts=48)
+    for i, z in enumerate((z0+0.05, z0+0.22, z0+0.39)):
+        torus("IR_BAFFLE_RING_%d" % i, (0, 0, z), ar+0.04-0.012*i, 0.016, M("gold"), root)
+    torus("IR_APERTURE_RIM", (0, 0, z0+0.43), ar, 0.026, M("gold"), root)
+    cyl("IR_WINDOW", (0, 0, z0+0.41), ar-0.025, 0.022, M("glass"), root, verts=48)
+    cyl("IR_TEL_TUBE", (0, 0, z0+0.18), ar+0.07, 0.12, M("structure"), root, verts=48)
+    # cryocooler / radiator on -Y
+    box("IR_CRYO_RAD", (0, -by/2-0.03, -0.05), (bx*0.72, 0.05, bz*0.62), M("radiator"), root, bevel=0.008)
+    for z in (-0.30, 0.0, 0.30):
+        box("IR_RAD_RIB", (0, -by/2-0.07, z), (bx*0.74, 0.02, 0.03), M("structure"), root, bevel=0.002)
+    cyl("IR_CRYO_COLDHEAD", (0, -by/2+0.02, 0.10), 0.07, 0.24, M("dark"), root, verts=20)
+    # side avionics + star trackers + S-band
+    for ang, z in ((90, -0.15), (210, 0.10), (330, -0.25)):
+        a = math.radians(ang)
+        box("IR_EQ", (math.cos(a)*(bx/2+0.02), math.sin(a)*(by/2+0.02), z), (0.06, 0.22, 0.34),
+            M("gold") if ang % 180 == 90 else M("body"), root, bevel=0.006, rot=(0, 0, a))
+    star_tracker("IR_ST0", root, (-0.30, 0.28, bz/2+0.10))
+    star_tracker("IR_ST1", root, (0.30, -0.22, bz/2+0.10))
+    dish("IR_SBAND", root, (0.30, 0.30, bz/2+0.10), det.get("sband_radius", 0.16))
+    cyl("IR_ANT_ROD", (-0.32, -0.30, bz/2+0.16), 0.012, 0.28, M("structure"), root, verts=8)
+    # two solar wings
+    wy = wg.get("offset", bx/2 + 0.02)
+    for sign, ang, tag in ((1, 0, "R"), (-1, 180, "L")):
+        solar_wing("IR_WING_" + tag, root, (sign*wy, 0.0), ang,
+                   length=wg.get("length", 2.25), width=wg.get("width", 0.72),
+                   z=wg.get("z", 0.05), tilt_deg=wg.get("tilt_deg", 0), panels=wg.get("panels", 2))
+    for dx, dy in det.get("thruster_positions", ((0.35,0.0),(-0.22,0.28),(-0.22,-0.28))):
+        thruster("IR_THR", root, (dx, dy, -bz/2-0.08), 0.07)
+    return root
+
 def build_geo(cfg):
     bus = cfg.get("bus", {})
     ant = cfg.get("antennas", {})
@@ -546,6 +592,7 @@ BUILDERS = {
     "sar": build_sar,
     "hyperspectral": build_hyperspectral,
     "geo": build_geo,
+    "ir": build_ir,
 }
 
 
@@ -707,6 +754,23 @@ def export_stl(objs, path):
 
 
 # ------------------------------------------------------------------ build pipeline
+
+def add_nadir_marker(root, cfg):
+    """Explicit +Z Earth-pointing marker for every satellite model.
+    The arrow points to +Z = nadir; payload boresight requirement is in cfg['earth_pointing']."""
+    ep = cfg.get("earth_pointing", {})
+    x, y, _ = ep.get("marker_offset", [1.2, 0.0, 0.0])
+    # slim shaft + arrow head + crosshair ring at the +Z end
+    cyl("NADIR_ARROW_SHAFT", (x, y, 0.48), 0.022, 0.92, MAT["nadir"], root, verts=16)
+    cone("NADIR_ARROW_HEAD", (x, y, 1.02), 0.085, 0.0, 0.22, MAT["nadir"], root, verts=20)
+    torus("NADIR_CROSSHAIR", (x, y, 1.14), 0.14, 0.012, MAT["nadir"], root, mseg=32)
+    for s in (-1, 1):
+        box("NADIR_CROSS_%d" % (s + 2), (x + s * 0.14, y, 1.14),
+            (0.24, 0.008, 0.008), MAT["nadir"], root, bevel=0.0)
+        box("NADIR_CROSS_Y_%d" % (s + 2), (x, y + s * 0.14, 1.14),
+            (0.008, 0.24, 0.008), MAT["nadir"], root, bevel=0.0)
+    return root
+
 def build_one(name, cfg, ai_blockout="", do_render=True, only_views=None,
               export=("glb", "blend"), out_dir=DEFAULT_OUT, tag="final"):
     render_cfg = cfg.get("render", {})
@@ -714,6 +778,7 @@ def build_one(name, cfg, ai_blockout="", do_render=True, only_views=None,
     build_materials()
     sc, cam, cd = setup_studio(render_cfg)
     root = BUILDERS[cfg["build"]](cfg)
+    add_nadir_marker(root, cfg)
     add_ai_reference(ai_blockout, "AI_BLOCKOUT_REF")
     mn, mx, center, size = frame_model([root])
     print(f"MODEL {name} bbox", tuple(round(v, 2) for v in (mx - mn)),
